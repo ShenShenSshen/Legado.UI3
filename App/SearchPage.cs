@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -12,7 +13,7 @@ namespace Legado.UI3;
 public sealed partial class MainWindow
 {
     private readonly ObservableCollection<SearchResult> searchResults = [];
-    private readonly Dictionary<string, SearchResult> searchByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(string Name, string Author, string Source, string Url), SearchResult> searchByBook = [];
     private string searchKeyword = "";
     private bool startSearchOnOpen;
     private bool focusSearchOnOpen;
@@ -60,7 +61,7 @@ public sealed partial class MainWindow
         {
             currentSearch?.Cancel();
             searchResults.Clear();
-            searchByName.Clear();
+            searchByBook.Clear();
             status.Text = "";
             store.Settings["searchMode"] = mode.SelectedIndex == 1 ? "web" : "src";
             SaveSoon();
@@ -79,7 +80,7 @@ public sealed partial class MainWindow
             stop.Visibility = Visibility.Visible;
             status.Text = "正在搜索…";
             searchResults.Clear();
-            searchByName.Clear();
+            searchByBook.Clear();
             try
             {
                 await initialization;
@@ -138,25 +139,37 @@ public sealed partial class MainWindow
 
     private void AddSearchHit(JsonObject hit)
     {
-        var name = hit.S("name");
-        if (searchByName.TryGetValue(name, out var match)) match.Add(hit);
+        var author = BookAuthor(hit);
+        var key = (BookIdentityText(hit.S("name")), author, author == "" ? hit.S("sourceId") : "", author == "" ? hit.S("bookUrl") : "");
+        if (searchByBook.TryGetValue(key, out var match)) match.Add(hit);
         else
         {
             var result = new SearchResult(hit);
-            searchByName.Add(name, result);
+            searchByBook.Add(key, result);
             searchResults.Add(result);
         }
     }
 
+    private static string BookIdentityText(string text) => text.Normalize(NormalizationForm.FormKC).Trim().ToUpperInvariant();
+    private static string BookAuthor(JsonObject book)
+    {
+        var author = BookIdentityText(book.S("author"));
+        if (author.StartsWith("作者:", StringComparison.Ordinal)) author = author[3..].Trim();
+        return author is "佚名" or "未知" or "未知作者" or "作者未知" or "不详" ? "" : author;
+    }
+    private static bool IsSwitchCandidate(JsonObject current, JsonObject candidate) =>
+        BookIdentityText(current.S("name")) == BookIdentityText(candidate.S("name")) &&
+        (BookAuthor(current) == "" || BookAuthor(candidate) == "" || BookAuthor(current) == BookAuthor(candidate));
+
     private JsonObject[] SearchSources(JsonObject? book = null)
     {
-        var enabled = store.Sources.Objects().Where(s => s.B("enabled", true) && s.S("searchUrl") != "").ToArray();
+        var sourceId = book?.S("sourceId");
+        var enabled = store.Sources.Objects().Where(s => s.B("enabled", true) && s.S("searchUrl") != "" && s.S("id") != sourceId).ToArray();
         var configured = book is null ? store.Settings.I("searchLimit", 40) : store.Settings.I("switchLimit", 24);
         var available = configured != 0 && enabled.Any(s => s.S("quality") != "dead")
             ? enabled.Where(s => s.S("quality") != "dead") : enabled;
-        var sourceId = book?.S("sourceId");
         var used = store.Books.Objects().Select(b => b.S("sourceId")).ToHashSet();
-        var ordered = available.OrderBy(s => s.S("id") == sourceId ? 0 : used.Contains(s.S("id")) ? 1 : s.S("quality") switch
+        var ordered = available.OrderBy(s => used.Contains(s.S("id")) ? 1 : s.S("quality") switch
         {
             "great" or "ok" => 2, "dead" => 4, _ => 3
         });
@@ -360,8 +373,26 @@ public sealed partial class MainWindow
     private async Task SwitchSourceAsync(JsonObject book)
     {
         await initialization;
+        if (ReferenceEquals(readerBook, book) && reviewOrigin is not null)
+        {
+            ShowNotice("请先回到刚才，或选择从这里继续");
+            return;
+        }
         var targets = SearchSources(book);
         if (targets.Length == 0) { ShowNotice("先在「书源」中启用可用的网络书源", true); return; }
+        if (ReferenceEquals(readerBook, book)) await CaptureReadingPositionAsync();
+        var session = readerSession;
+        var previous = store.Progress[book.S("id")];
+        var active = ReferenceEquals(readerBook, book);
+        var chapter = active ? (readerError?.Visibility == Visibility.Visible ? requestedChapter : readingIndex) : previous.I("ci");
+        var position = active ? (chapter == readingIndex ? readingPercent : 0) : previous.D("pct");
+        var title = (book["chapters"] as JsonArray) is { } old && chapter >= 0 && chapter < old.Count ? old[chapter].S("title") : previous.S("title");
+        if (title.Length == 0 && (active || previous is not null))
+        {
+            ShowNotice("当前章节缺少标题，请刷新目录后再试读", true);
+            return;
+        }
+        var targetLabel = title.Length > 0 ? title : "第一章";
         var query = new TextBox { Header = "书名", Text = book.S("name"), MinWidth = 320 };
         var status = Ui.Text($"{targets.Length} 个候选书源", 13, true);
         var hits = new ObservableCollection<SwitchHit>();
@@ -382,7 +413,10 @@ public sealed partial class MainWindow
             status.Text = "正在查找其他来源…";
             try
             {
-                await SearchAcrossAsync(targets, keyword, cancellation.Token, h => hits.Add(new(h)), () => status.Text = $"已检索 {++completed} / {targets.Length} 个书源");
+                await SearchAcrossAsync(targets, keyword, cancellation.Token, h =>
+                {
+                    if (IsSwitchCandidate(book, h)) hits.Add(new(h));
+                }, () => status.Text = $"已检索 {++completed} / {targets.Length} 个书源");
                 status.Text = hits.Count == 0 ? "未找到可换的书源" : $"找到 {hits.Count} 个版本";
             }
             catch (OperationCanceledException) { if (search == cancellation) status.Text = "已停止搜索"; }
@@ -390,35 +424,83 @@ public sealed partial class MainWindow
         }
         var dialog = new ContentDialog
         {
-            Title = "换源", Content = Ui.Stack(Ui.Columns("*,Auto", query, Ui.Row(run, stop)), status, list), XamlRoot = root.XamlRoot,
-            PrimaryButtonText = "切换到所选", CloseButtonText = "取消", IsPrimaryButtonEnabled = false
+            Title = "换源", Content = Ui.Stack(Ui.Text($"试读《{book.S("name")}》 · {targetLabel}", 14, true),
+                Ui.Columns("*,Auto", query, Ui.Row(run, stop)), status, list), XamlRoot = root.XamlRoot,
+            PrimaryButtonText = "试读当前章", CloseButtonText = "取消", IsPrimaryButtonEnabled = false
         };
         list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is SwitchHit;
-        dialog.Opened += (_, _) => _ = RunAsync(FindAsync);
-        var choice = await dialog.ShowAsync();
-        search?.Cancel();
-        if (choice != ContentDialogResult.Primary || list.SelectedItem is not SwitchHit hit) return;
-
-        var previous = store.Progress[book.S("id")];
-        int chapter = ReferenceEquals(readerBook, book) ? readingIndex : previous.I("ci");
-        double position = ReferenceEquals(readerBook, book) ? readingPercent : previous.D("pct");
-        var title = (book["chapters"] as JsonArray) is { } old && chapter >= 0 && chapter < old.Count ? old[chapter].S("title") : previous.S("title");
-        var replacement = await BuildOnlineBookAsync(hit.Data);
-        var next = (JsonArray)replacement["chapters"]!;
-        if (next.Count == 0) throw new IOException("所选书源没有可用目录");
-        var index = await ChapterMatchAsync(next, title, chapter, book.I("total"));
-        replacement["id"] = book.S("id");
-        _ = await LoadOnlineChapterAsync(replacement, next[index]!.AsObject());
-        foreach (var key in new[] { "kind", "bookUrl", "tocUrl", "sourceId", "sourceName", "origin", "originName", "chapters", "total", "updatedAt" })
-            book[key] = replacement[key]?.DeepClone();
-        if (book.Parent is not null)
+        var started = false;
+        dialog.Opened += (_, _) => { if (!started) { started = true; _ = RunAsync(FindAsync); } };
+        while (true)
         {
-            store.Progress[book.S("id")] = NewProgress(index, next[index].S("title"), position);
-            await store.SaveAsync();
+            var choice = await dialog.ShowAsync();
+            var pending = search;
+            search = null;
+            pending?.Cancel();
+            if (choice != ContentDialogResult.Primary || list.SelectedItem is not SwitchHit hit) return;
+
+            (JsonObject Book, int Index, string Excerpt) preview;
+            try { preview = await PreviewSourceAsync(book, hit.Data, title); }
+            catch (Exception error) when (error is IOException or TimeoutException) { status.Text = error.Message; continue; }
+
+            var target = preview.Book["chapters"]![preview.Index];
+            var heading = Ui.Text(target.S("title"), 18);
+            var content = Ui.Stack(heading, Ui.Text(hit.Name + " · " + preview.Book.S("author") + " · " + preview.Book.S("sourceName"), 13, true),
+                Ui.Text(preview.Excerpt, 15));
+            if (BookAuthor(preview.Book) == "" || BookAuthor(book) == "")
+                content.Children.Insert(2, Ui.Text("作者信息不完整，请核对正文", 13, true));
+            var scroll = Ui.Scroll(content);
+            scroll.MaxHeight = 420;
+            scroll.Width = DialogWidth(460);
+            var confirm = await DialogAsync("换源试读", scroll, "确认换源", "选择其他来源", ContentDialogButton.Close);
+            if (confirm == ContentDialogResult.Secondary) continue;
+            if (confirm != ContentDialogResult.Primary) return;
+            if (readerSession != session)
+            {
+                ShowNotice("阅读位置已变化，请重新试读当前章", true);
+                return;
+            }
+
+            foreach (var key in new[] { "kind", "bookUrl", "tocUrl", "sourceId", "sourceName", "origin", "originName", "chapters", "total", "updatedAt" })
+                book[key] = preview.Book[key]?.DeepClone();
+            if (book.Parent is not null)
+            {
+                store.Progress[book.S("id")] = NewProgress(preview.Index, target.S("title"), position);
+                await store.SaveAsync();
+            }
+            if (ReferenceEquals(readerBook, book)) await OpenReaderAsync(book, preview.Index, position);
+            else if (currentPage == "shelf") Navigate("shelf");
+            ShowNotice($"已切换到「{book.S("sourceName")}」");
+            return;
         }
-        if (ReferenceEquals(readerBook, book)) await OpenReaderAsync(book, index, position);
-        else if (currentPage == "shelf") Navigate("shelf");
-        ShowNotice($"已切换到「{book.S("sourceName")}」");
+    }
+
+    private async Task<(JsonObject Book, int Index, string Excerpt)> PreviewSourceAsync(JsonObject book, JsonObject hit, string title)
+    {
+        if (!IsSwitchCandidate(book, hit)) throw new IOException("所选来源的书名或作者与当前书籍不符");
+        var replacement = await BuildOnlineBookAsync(hit);
+        if (!IsSwitchCandidate(book, replacement)) throw new IOException("所选来源的书名或作者与当前书籍不符");
+        var chapters = replacement["chapters"].Objects().ToArray();
+        if (chapters.Length == 0) throw new IOException("所选书源没有可用目录");
+        var index = 0;
+        if (title.Length > 0)
+        {
+            var match = await engine.RunAsync("matchChapter", new()
+            {
+                ["chapters"] = new JsonArray(chapters.Select(c => (JsonNode?)JsonValue.Create(c.S("title"))).ToArray()),
+                ["title"] = title, ["strict"] = true
+            });
+            index = match?.GetValue<int>() ?? -1;
+            if (index < 0 || index >= chapters.Length) throw new IOException($"所选书源找不到对应章节「{title}」");
+        }
+        replacement["id"] = book.S("id");
+        var paragraphs = await LoadOnlineChapterAsync(replacement, chapters[index]);
+        var excerpt = string.Join("\n\n", paragraphs.OfType<JsonValue>()
+            .Select(value => value.TryGetValue<string>(out var text) ? text.Trim() : "")
+            .Where(text => text.Length > 0 && !text.StartsWith("@img:", StringComparison.Ordinal) && !text.StartsWith("data:image/", StringComparison.Ordinal))
+            .Take(4).Select(text => text.Length > 600 ? text[..600] : text));
+        if (excerpt.Length == 0) throw new IOException("所选章节没有可试读的文字");
+        return (replacement, index, excerpt.Length > 600 ? excerpt[..600] + "…" : excerpt);
     }
 }
 

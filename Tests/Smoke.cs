@@ -68,6 +68,7 @@ public sealed partial class MainWindow
             RefreshSources();
             Check(sourceList.SelectedItems.Count == 0 && sourceList.Items.Count == 1, "filter clears hidden selections");
             sourceQuery = "";
+            TestSearchBookIdentity(Check);
             var readFixture = Path.Combine(store.Root, "长篇示例.txt");
             var body = string.Join("\n", Enumerable.Range(1, 110).Select(i => string.Concat(Enumerable.Repeat(
                 $"{i:000} 页上的文字需要留在原来的顺序。Legado·UI3正在测试一段比较长的正文，让读者可以翻页和继续看下一章。", i == 45 ? 10 : 1))));
@@ -152,6 +153,7 @@ public sealed partial class MainWindow
             await Task.Delay(320);
             Check(Math.Abs(saved - readingPercent) < .08, "scroll position restored");
             await TestReaderResumeAsync(localBook, Check);
+            await TestDirectoryReviewAsync(localBook, Check);
             await readerWeb.ExecuteScriptAsync("const v=document.getElementById('viewport'); v.scrollTop=v.scrollHeight;");
             await WaitForAsync(async () => await readerWeb.ExecuteScriptAsync("!!document.querySelector('.chapter[data-ci=\"1\"]')") == "true");
             Check(true, "scroll mode appends next chapter");
@@ -210,6 +212,16 @@ public sealed partial class MainWindow
                 Check(source.S("quality") == "ok", "detection writes a usable source result");
                 var book = await BuildOnlineBookAsync(result.Objects().First());
                 Check(book.I("total") >= 3, "source engine obtains the online table of contents");
+                var beforePreview = book.Copy();
+                var alternateHit = result.Objects().First();
+                var trial = await PreviewSourceAsync(book, alternateHit, "第2章 夜里的灯火");
+                Check(trial.Index == 1 && trial.Excerpt.Contains("样例章节正文") && JsonNode.DeepEquals(book, beforePreview) &&
+                    store.Progress[book.S("id")] is null, "source trial reads the matching chapter without applying the switch");
+                var chapterMissing = false;
+                try { await PreviewSourceAsync(book, alternateHit, "第128章 归途"); }
+                catch (IOException missing) { chapterMissing = missing.Message.Contains("找不到对应章节", StringComparison.Ordinal); }
+                Check(chapterMissing && JsonNode.DeepEquals(book, beforePreview), "source trial reports missing chapters instead of guessing by progress");
+                await TestSourceSwitchDialogAsync(book, source, Check);
                 store.Books.Add(book);
                 await OpenReaderAsync(book, 0);
                 await Task.Delay(150);
@@ -561,24 +573,34 @@ public sealed partial class MainWindow
 
     private async Task TestExploreAsync(JsonObject source, Action<bool, string> check)
     {
+        var windowSize = AppWindow.Size;
         source["exploreUrl"] = "点击榜::/rank?page={{page}}&&单页::/rank?page=1";
         source["ruleExplore"] = new JsonObject { ["bookList"] = ".rank", ["name"] = "a@text", ["bookUrl"] = "a@href", ["coverUrl"] = "img@src" };
         var switched = source.Copy();
         switched["id"] = "browse-alt";
         switched["name"] = "Z 另一个源";
         switched["group"] = "模拟榜单分组";
-        switched["exploreUrl"] = """[{"title":"人气排行","url":"/rank?other=1"}]""";
         var slowServer = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         slowServer.Start();
+        var slowAddress = "http://127.0.0.1:" + ((IPEndPoint)slowServer.LocalEndpoint).Port;
+        const int categoryCount = 1645;
+        switched["exploreUrl"] = J.Array(Enumerable.Range(0, categoryCount).Select(index => new JsonObject
+        {
+            ["title"] = index switch { 0 => "人气排行", 1 => "慢速分类", _ => $"分类 {index:D4}" },
+            ["url"] = index switch { 0 => "/rank?other=1", 1 => slowAddress + "/books", _ => $"/rank?page=2&category={index}" }
+        }));
         var slow = source.Copy();
         slow["id"] = "browse-slow";
         slow["name"] = "Z 慢速源";
-        slow["exploreUrl"] = "<js>java.ajax('http://127.0.0.1:" + ((IPEndPoint)slowServer.LocalEndpoint).Port + "/categories')</js>";
+        slow["exploreUrl"] = $"<js>java.ajax('{slowAddress}/categories')</js>";
         store.Sources.Add(slow);
         store.Sources.Add(switched);
-        async Task<(Flyout Picker, ListView List)> OpenPickerAsync()
+        GridView? BookGrid() => VisualChildren<GridView>((DependencyObject)page.Content).FirstOrDefault();
+        Task WaitForBookAsync(string name) => WaitForAsync(() =>
+            Task.FromResult(BookGrid()?.Items.OfType<ExploreBookRow>().Any(row => row.Name == name) == true));
+        async Task<(Flyout Picker, ListView List)> OpenPickerAsync(DropDownButton? selector = null)
         {
-            var button = VisualChildren<DropDownButton>((Microsoft.UI.Xaml.DependencyObject)page.Content).First();
+            var button = selector ?? VisualChildren<DropDownButton>((DependencyObject)page.Content).First();
             var picker = (Flyout)button.Flyout;
             var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             void OnOpened(object? _, object args) => opened.TrySetResult();
@@ -592,10 +614,10 @@ public sealed partial class MainWindow
             return (picker, VisualChildren<ListView>(picker.Content).Single());
         }
 
-        async Task ChooseAsync(string name)
+        async Task ChooseAsync(string name, DropDownButton? selector = null)
         {
-            var (picker, list) = await OpenPickerAsync();
-            var choice = list.Items.OfType<ExploreSourceOption>().Single(item => item.Name == name);
+            var (picker, list) = await OpenPickerAsync(selector);
+            var choice = list.Items.OfType<ExploreOption>().Single(item => item.Name == name);
             list.ScrollIntoView(choice);
             await WaitForAsync(() => Task.FromResult(list.ContainerFromItem(choice) is ListViewItem));
             var container = (ListViewItem)list.ContainerFromItem(choice);
@@ -623,19 +645,94 @@ public sealed partial class MainWindow
             check((await engine.RunAsync("exploreCategories", new() { ["source"] = script })).Objects().Single().S("title") == "动态榜单",
                 "dynamic discovery categories use the existing rule engine");
             lastExploreSource = source.S("id");
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1264, 852));
             SelectPage("explore");
-            await WaitForAsync(() => Task.FromResult(VisualChildren<ListView>((Microsoft.UI.Xaml.DependencyObject)page.Content)
-                .Any(l => l.Items.OfType<ExploreBookRow>().Any(r => r.Name == "点击首位"))));
+            await WaitForBookAsync("点击首位");
+            var grid = BookGrid()!;
+            var layout = (FrameworkElement)page.Content;
+            var sourceButton = VisualChildren<DropDownButton>(layout).First();
+            var category = VisualChildren<DropDownButton>(layout).Single(button =>
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button).StartsWith("选择分类或榜单", StringComparison.Ordinal));
+            var refresh = VisualChildren<Button>(layout).Single(button => button.Content is "刷新");
+            double Middle(FrameworkElement control) => control.TransformToVisual(layout).TransformPoint(new(0, control.ActualHeight / 2)).Y;
+            check(Math.Abs(Middle(sourceButton) - Middle(category)) < 1 && Math.Abs(Middle(refresh) - Middle(category)) < 1,
+                "browse refresh aligns vertically with both selectors");
+            async Task CheckColumnsAsync(int width, int columns)
+            {
+                AppWindow.Resize(new Windows.Graphics.SizeInt32(width, 852));
+                await WaitForAsync(() =>
+                {
+                    if (grid.ItemsPanelRoot is not ItemsWrapGrid panel || panel.MaximumRowsOrColumns != columns ||
+                        grid.ContainerFromIndex(0) is not FrameworkElement first || grid.ContainerFromIndex(columns) is not FrameworkElement wrapped)
+                        return Task.FromResult(false);
+                    double ItemTop(FrameworkElement item) => item.TransformToVisual(grid).TransformPoint(default).Y;
+                    var last = grid.ContainerFromIndex(columns - 1) as FrameworkElement;
+                    return Task.FromResult(last is not null && Math.Abs(ItemTop(last) - ItemTop(first)) < 1 && ItemTop(wrapped) > ItemTop(first));
+                });
+                check(true, $"browse shows {columns} card columns at {width}px window width");
+            }
+            await CheckColumnsAsync(1264, 3);
+            await CheckColumnsAsync(850, 2);
+            await CheckColumnsAsync(650, 1);
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1264, 852));
+            check(grid.Items.OfType<ExploreBookRow>().Select(row => row.Rank).SequenceEqual(new[] { 1, 2, 3, 4 }),
+                "browse cards preserve ranking order");
+            await ChooseAsync("单页", category);
+            await WaitForAsync(() => Task.FromResult(grid.Items.OfType<ExploreBookRow>().Any(row => row.RankLabel == "")));
+            check(grid.Items.OfType<ExploreBookRow>().All(row => row.RankLabel == ""), "ordinary discovery categories omit rank labels");
+            var firstCard = grid.Items[0];
+            grid.ScrollIntoView(firstCard);
+            await WaitForAsync(() => Task.FromResult(grid.ContainerFromItem(firstCard) is GridViewItem));
+            var cardPeer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement((GridViewItem)grid.ContainerFromItem(firstCard));
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)cardPeer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+            ContentDialog? preview = null;
+            await WaitForAsync(() => Task.FromResult((preview = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                .Where(popup => popup.Child is not null).SelectMany(popup => VisualChildren<ContentDialog>(popup.Child))
+                .FirstOrDefault(dialog => dialog.PrimaryButtonText == "加入书架")) is not null));
+            preview!.Hide();
+            check(true, "browse card opens the book preview");
             await ChooseAsync("Z 另一个源");
-            await WaitForAsync(() => Task.FromResult(VisualChildren<ListView>((Microsoft.UI.Xaml.DependencyObject)page.Content)
-                .Any(l => l.Items.OfType<ExploreBookRow>().Any(r => r.Name == "另一榜单"))));
+            await WaitForBookAsync("另一榜单");
             check(true, "native browse page can switch to another source and display its ranking");
+            var (categoryPicker, categoryList) = await OpenPickerAsync(category);
+            try
+            {
+                await WaitForAsync(() => Task.FromResult(categoryList.ItemsPanelRoot is ItemsStackPanel { FirstVisibleIndex: >= 0 }));
+                var panel = (ItemsStackPanel)categoryList.ItemsPanelRoot;
+                var scroll = VisualChildren<ScrollViewer>(categoryList).First();
+                scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
+                await WaitForAsync(() => Task.FromResult(panel.LastVisibleIndex == categoryCount - 1));
+                check(categoryList.Items.Count == categoryCount && VisualChildren<ListViewItem>(categoryList).Count() < 100,
+                    $"browse can scroll through {categoryCount} categories with recycled rows");
+                var filter = VisualChildren<TextBox>(categoryPicker.Content).Single();
+                filter.Text = "1644";
+                await WaitForAsync(() => Task.FromResult(categoryList.Items.Count == 1 && categoryList.Items[0] is ExploreOption { Name: "分类 1644" }));
+                check(true, "browse filters long category lists by name");
+            }
+            finally
+            {
+                var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnClosed(object? _, object args) => closed.TrySetResult();
+                categoryPicker.Closed += OnClosed;
+                try
+                {
+                    categoryPicker.Hide();
+                    await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                finally { categoryPicker.Closed -= OnClosed; }
+            }
+            await ChooseAsync("慢速分类", category);
+            using var slowCategoryTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var slowCategoryRequest = await slowServer.AcceptTcpClientAsync(slowCategoryTimeout.Token);
+            await ChooseAsync("分类 1644", category);
+            await WaitForBookAsync("第二页首位");
+            check(Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(category).EndsWith("分类 1644", StringComparison.Ordinal),
+                "selecting the last category cancels a stalled list and shows its own books");
             await ChooseAsync("Z 慢速源");
             using var waiting = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             using var stalled = await slowServer.AcceptTcpClientAsync(waiting.Token);
             await ChooseAsync("Z 另一个源");
-            await WaitForAsync(() => Task.FromResult(VisualChildren<ListView>((Microsoft.UI.Xaml.DependencyObject)page.Content)
-                .Any(l => l.Items.OfType<ExploreBookRow>().Any(r => r.Name == "另一榜单"))));
+            await WaitForBookAsync("另一榜单");
             check(true, "switching sources cancels the previous synchronous network request");
 
             var extraSources = Enumerable.Range(1, 1642).Select(i => new JsonObject
@@ -646,8 +743,7 @@ public sealed partial class MainWindow
             try
             {
                 SelectPage("explore");
-                await WaitForAsync(() => Task.FromResult(VisualChildren<ListView>((Microsoft.UI.Xaml.DependencyObject)page.Content)
-                    .Any(l => l.Items.OfType<ExploreBookRow>().Any(r => r.Name == "另一榜单"))));
+                await WaitForBookAsync("另一榜单");
                 var (picker, list) = await OpenPickerAsync();
                 var count = list.Items.Count;
                 await WaitForAsync(() => Task.FromResult(list.ItemsPanelRoot is ItemsStackPanel { FirstVisibleIndex: >= 0 }));
@@ -664,13 +760,13 @@ public sealed partial class MainWindow
                 var filter = VisualChildren<TextBox>(picker.Content).Single();
                 filter.Text = "模拟榜单分组";
                 await WaitForAsync(() => Task.FromResult(list.Items.Count == 1));
-                check(count >= 1645 && list.SelectedItem is ExploreSourceOption { Name: "Z 另一个源" },
+                check(count >= 1645 && list.SelectedItem is ExploreOption { Name: "Z 另一个源" },
                     $"browse picker filters {count} sources by group and retains the active source");
                 picker.Hide();
             }
             finally { foreach (var extra in extraSources) store.Sources.Remove(extra); }
         }
-        finally { slowServer.Stop(); SelectPage("shelf"); store.Sources.Remove(slow); store.Sources.Remove(switched); }
+        finally { AppWindow.Resize(windowSize); slowServer.Stop(); SelectPage("shelf"); store.Sources.Remove(slow); store.Sources.Remove(switched); }
     }
 
     private async Task TestBookshelfLayoutAsync(JsonObject book, Action<bool, string> check)
@@ -856,6 +952,120 @@ public sealed partial class MainWindow
         await OpenReaderAsync(book);
         check(Math.Abs(readingPercent - .36) < .01 && store.Progress[book.S("id")]?["anchor"] is JsonObject,
             "legacy percent-only progress restores and acquires a paragraph position");
+    }
+
+    private void TestSearchBookIdentity(Action<bool, string> check)
+    {
+        JsonObject Hit(string author, int source) => new()
+        {
+            ["name"] = "同名测试书", ["author"] = author, ["sourceId"] = $"source-{source}",
+            ["bookUrl"] = $"https://source-{source}.example.test/book"
+        };
+        try
+        {
+            var original = Hit("林遥", 1);
+            var unrelated = Hit("周遥", 2);
+            foreach (var hit in new[] { original, unrelated, Hit("作者：林遥", 3), Hit("", 4), Hit("佚名", 5) }) AddSearchHit(hit);
+            check(searchResults.Count == 4 && searchResults[0].Hits.Count == 2 && searchResults[1].Hits.Count == 1 &&
+                !IsSwitchCandidate(original, unrelated), "search and source switching keep same-title books by different authors apart");
+        }
+        finally { searchResults.Clear(); searchByBook.Clear(); }
+    }
+
+    private async Task TestDirectoryReviewAsync(JsonObject book, Action<bool, string> check)
+    {
+        var id = book.S("id");
+        ShowDirectory();
+        var pane = readerSplit!.Pane;
+        await WaitForAsync(() => Task.FromResult(VisualChildren<TextBox>(pane).Any(box => box.PlaceholderText == "搜索章名或章号")));
+        var query = VisualChildren<TextBox>(pane).Single(box => box.PlaceholderText == "搜索章名或章号");
+        var toc = VisualChildren<ListView>(pane).Single(list => list.Items.OfType<DirectoryChapter>().Any());
+        bool OnlyChapter(int index) => toc.Items.Count == 1 && toc.Items[0] is DirectoryChapter row && row.Index == index;
+        query.Text = "2";
+        await WaitForAsync(() => Task.FromResult(OnlyChapter(1)));
+        query.Text = "山路";
+        await WaitForAsync(() => Task.FromResult(OnlyChapter(0)));
+        check(true, "directory filters by chapter title and Arabic numbers in Chinese chapter titles");
+        readerSplit.IsPaneOpen = false;
+
+        await CaptureReadingPositionAsync();
+        await FlushReadingProgressAsync();
+        var saved = store.Progress[id]!.AsObject().Copy();
+        await ReviewChapterAsync(readerChapters[1]);
+        await FlushReadingProgressAsync();
+        check(readingIndex == 1 && reviewOrigin is not null && JsonNode.DeepEquals(store.Progress[id], saved),
+            "temporary chapter review leaves saved progress intact");
+        await ReturnFromReviewAsync();
+        await WaitForAsync(() => Task.FromResult(JsonNode.DeepEquals(readingAnchor, saved["anchor"])));
+        check(readingIndex == 0 && reviewOrigin is null, "return from review restores the original chapter and paragraph anchor");
+
+        await ReviewChapterAsync(readerChapters[1]);
+        await CloseReaderAsync();
+        check(JsonNode.DeepEquals(store.Progress[id], saved), "closing during review keeps the original saved position");
+        await OpenReaderAsync(book);
+        await ReviewChapterAsync(readerChapters[1]);
+        await ContinueFromReviewAsync();
+        check(reviewOrigin is null && store.Progress[id].I("ci") == 1, "continuing from review explicitly saves the new chapter");
+        await ReadChapterAsync(0, saved.D("pct"), saved["anchor"] as JsonObject);
+    }
+
+    private async Task TestSourceSwitchDialogAsync(JsonObject book, JsonObject source, Action<bool, string> check)
+    {
+        var alternate = source.Copy();
+        alternate["id"] = "switch-preview-test";
+        alternate["name"] = "测试候选书源";
+        store.Sources.Add(alternate);
+        IEnumerable<ContentDialog> Dialogs() => Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+            .Where(popup => popup.Child is not null).SelectMany(popup => VisualChildren<ContentDialog>(popup.Child));
+        async Task<ContentDialog> FindDialogAsync(string title, string buttonText)
+        {
+            ContentDialog? dialog = null;
+            await WaitForAsync(() => Task.FromResult((dialog = Dialogs().FirstOrDefault(item =>
+                Equals(item.Title, title) && VisualChildren<Button>(item).Any(button => Equals(button.Content, buttonText)))) is not null));
+            return dialog!;
+        }
+        static void Invoke(ContentDialog dialog, string caption)
+        {
+            var button = VisualChildren<Button>(dialog).Single(control => Equals(control.Content, caption));
+            var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(button);
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+        }
+        async Task OpenTrialAsync()
+        {
+            var picker = await FindDialogAsync("换源", "试读当前章");
+            var list = VisualChildren<ListView>((UIElement)picker.Content).Single();
+            SwitchHit? hit = null;
+            await WaitForAsync(() => Task.FromResult((hit = list.Items.OfType<SwitchHit>().FirstOrDefault(item =>
+                item.Data.S("sourceId") == alternate.S("id"))) is not null));
+            list.SelectedItem = hit;
+            Invoke(picker, "试读当前章");
+        }
+        try
+        {
+            var missing = book.Copy();
+            missing["chapters"]![0]!["title"] = "第128章 归途";
+            var attempt = SwitchSourceAsync(missing);
+            await OpenTrialAsync();
+            await WaitForAsync(() => Task.FromResult(Dialogs().Any(dialog => dialog.Content is UIElement content &&
+                VisualChildren<TextBlock>(content).Any(block => block.Text.Contains("找不到对应章节", StringComparison.Ordinal)))));
+            (await FindDialogAsync("换源", "试读当前章")).Hide();
+            await attempt;
+            check(missing.S("sourceId") == source.S("id"), "missing chapter stays in the source picker with an explanation");
+
+            var editable = book.Copy();
+            var change = SwitchSourceAsync(editable);
+            await OpenTrialAsync();
+            var trial = await FindDialogAsync("换源试读", "确认换源");
+            check(editable.S("sourceId") == source.S("id"), "source stays unchanged while the matching chapter is on screen");
+            Invoke(trial, "确认换源");
+            await change;
+            check(editable.S("sourceId") == alternate.S("id"), "source changes only after confirming the trial");
+        }
+        finally
+        {
+            foreach (var dialog in Dialogs().ToArray()) dialog.Hide();
+            store.Sources.Remove(alternate);
+        }
     }
 
     private async Task<string> ReaderGeometryAsync() => await readerWeb!.ExecuteScriptAsync("""
@@ -1138,7 +1348,8 @@ public sealed partial class MainWindow
                     </script>
                     """ :
                     path.StartsWith("/rank?") ? "<div class='rank'><a href='/book'>" + (path.Contains("other=1") ? "另一榜单" : path.Contains("page=2") ? "第二页首位" : "点击首位") +
-                    "</a><img src='/cover.jpg'></div><div class='rank'><a href='/book-two'>" + (path.Contains("page=2") ? "第二页次位" : "点击次位") + "</a></div>" :
+                    "</a><img src='/cover.jpg'></div><div class='rank'><a href='/book-two'>" + (path.Contains("page=2") ? "第二页次位" : "点击次位") + "</a></div>" +
+                    (path.Contains("page=1") ? "<div class='rank'><a href='/book-three'>点击第三位</a></div><div class='rank'><a href='/book-four'>点击第四位</a></div>" : "") :
                     path.StartsWith("/search") ? "<div class='result'><a href='/book'>纸上旅程</a></div>" :
                     path.StartsWith("/chapter") ? "<article><p>" + string.Concat(Enumerable.Repeat("样例章节正文按原来的顺序显示。", 80)) + "</p></article>" :
                     "<h1>纸上旅程</h1><div id='list'><a href='/chapter/1'>第一章 山路</a><a href='/chapter/2'>第二章 灯火</a>" +

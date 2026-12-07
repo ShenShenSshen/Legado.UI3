@@ -78,11 +78,21 @@
           const guess = p.previousTotal > 0 ? p.index * titles.length / p.previousTotal : p.index;
           const match = predicate => titles.flatMap((t, i) => predicate(t, i) ? [i] : []);
           let matches = wanted ? match(t => t === wanted) : [];
+          if (p.strict) {
+            if (!matches.length && Number.isFinite(number))
+              matches = match((_, i) => Engine.chapNo(p.chapters[i]) === number);
+            value = matches.length === 1 ? matches[0] : -1;
+            break;
+          }
           if (wanted && !matches.length) matches = match(t => t && (t.startsWith(wanted) || wanted.startsWith(t)));
           if (!matches.length && Number.isFinite(number)) matches = match((_, i) => Engine.chapNo(p.chapters[i]) === number);
           value = matches.length ? matches.reduce((best, i) => Math.abs(i - guess) < Math.abs(best - guess) ? i : best) : Math.round(guess);
           break;
         }
+        case 'chapterNumbers': value = p.titles.map(title => {
+          const number = Engine.chapNo(title);
+          return Number.isFinite(number) ? number : null;
+        }); break;
         case 'sniff': value = await Engine.sniffBook(network, p.url, { timeout: 20000 }); break;
         default: throw new Error('Unknown engine operation');
       }

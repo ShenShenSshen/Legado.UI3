@@ -19,6 +19,7 @@ public sealed partial class MainWindow
     private SplitView? readerSplit;
     private FrameworkElement? readerSettingsPane;
     private FrameworkElement? readerTop, readerBottom, readerError;
+    private FrameworkElement? readerReviewActions;
     private TextBlock? readerTitle, readerPosition;
     private Button? readerPrevious, readerNext, readerSpeech;
     private MenuFlyoutItem? readerSwitch, readerFullScreen;
@@ -28,6 +29,7 @@ public sealed partial class MainWindow
     private int readingIndex, requestedChapter, readerSession;
     private double readingPercent;
     private JsonObject? readingAnchor;
+    private (JsonObject Chapter, double Percent, JsonObject? Anchor)? reviewOrigin;
     private string readingToken = "";
     private bool readerBusy, progressDirty, appending, prefetchFailed, readerWasFullScreen;
     private readonly DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromMilliseconds(1200) };
@@ -70,7 +72,11 @@ public sealed partial class MainWindow
         readerBody.Children.Add(readerWeb);
         readerError = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
         readerBody.Children.Add(readerError);
-        var content = Ui.Rows("Auto,*,Auto", readerTop, readerBody, readerBottom);
+        readerReviewActions = Ui.Row(ActionButton("回到刚才", ReturnFromReviewAsync, true),
+            ActionButton("从这里继续", ContinueFromReviewAsync));
+        readerReviewActions.HorizontalAlignment = HorizontalAlignment.Center;
+        UpdateReviewActions();
+        var content = Ui.Rows("Auto,*,Auto,Auto", readerTop, readerBody, readerReviewActions, readerBottom);
         content.RowSpacing = 0;
         // Overlay keeps the WebView viewport at exactly the same size when the pane opens.
         readerSplit = new SplitView { DisplayMode = SplitViewDisplayMode.Overlay, PanePlacement = SplitViewPanePlacement.Right, OpenPaneLength = 344, Content = content };
@@ -106,7 +112,7 @@ public sealed partial class MainWindow
         core.ProcessFailed += (_, _) => { if (readerBook is not null) ShowReaderError("阅读界面已停止。关闭应用后可重新打开。"); };
         core.Navigate(ReaderUrl);
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        progressTimer.Tick += (_, _) => { if (progressDirty && !readerBusy) _ = RunAsync(FlushReadingProgressAsync); };
+        progressTimer.Tick += (_, _) => { if (progressDirty && !readerBusy && reviewOrigin is null) _ = RunAsync(FlushReadingProgressAsync); };
         progressTimer.Start();
     }
 
@@ -135,6 +141,8 @@ public sealed partial class MainWindow
         readingIndex = 0;
         readingPercent = 0;
         readingAnchor = null;
+        reviewOrigin = null;
+        UpdateReviewActions();
         readerBusy = true;
         var saved = store.Progress[book.S("id")];
         var progress = percent ?? (chapter is null ? saved.D("pct") : 0);
@@ -261,7 +269,7 @@ public sealed partial class MainWindow
         public Uri Url { get; } = url;
     }
 
-    private async Task ReadChapterAsync(int index, double percent = 0, JsonObject? anchor = null)
+    private async Task ReadChapterAsync(int index, double percent = 0, JsonObject? anchor = null, bool returnFromReview = false)
     {
         var book = readerBook;
         if (book is null || readerChapters.Length == 0) throw new IOException("目录为空，请重试或换源");
@@ -294,6 +302,12 @@ public sealed partial class MainWindow
             readerBusy = false;
             await CaptureReadingPositionAsync(requestNext: true);
             if (session != readerSession) return;
+            if (returnFromReview)
+            {
+                reviewOrigin = null;
+                progressDirty = false;
+                UpdateReviewActions();
+            }
             await FlushReadingProgressAsync();
         }
         catch (Exception e)
@@ -301,7 +315,7 @@ public sealed partial class MainWindow
             if (session != readerSession) return;
             var originalPage = (e as RenderedChapterException)?.Url;
             readingToken = originalPage is null ? displayedToken : "";
-            ShowReaderError(e.Message, () => ReadChapterAsync(index, percent, anchor), originalPage);
+            ShowReaderError(e.Message, () => ReadChapterAsync(index, percent, anchor, returnFromReview), originalPage);
         }
         finally { if (session == readerSession) readerBusy = false; }
     }
@@ -463,17 +477,55 @@ public sealed partial class MainWindow
     {
         if (readerSplit is null || readerBook is null) return;
         var tabs = new Pivot();
-        var titles = readerChapters.Select(c => c.S("title")).ToArray();
-        var toc = new ListView { ItemsSource = titles, SelectedIndex = titles.Length > readingIndex ? readingIndex : -1, IsItemClickEnabled = true };
-        toc.ItemClick += (_, e) =>
+        var chapters = readerChapters.Select((chapter, index) => new DirectoryChapter(chapter, index)).ToArray();
+        var query = new TextBox { PlaceholderText = "搜索章名或章号" };
+        AutomationProperties.SetName(query, "搜索章名或章号");
+        var empty = Ui.Text("没有匹配的章节", 13, true);
+        var toc = new ListView { ItemsSource = chapters, SelectedIndex = chapters.Length > readingIndex ? readingIndex : -1,
+            IsItemClickEnabled = true, ItemTemplate = Ui.Template("""<TextBlock Text="{Binding Title}" Padding="6,7" TextWrapping="Wrap"/>""") };
+        int?[] numbers = [];
+        void Filter()
         {
-            var index = e.ClickedItem is string title ? Array.FindIndex(titles, s => ReferenceEquals(title, s)) : -1;
-            if (index < 0) index = toc.SelectedIndex;
+            var text = query.Text.Trim().Normalize(System.Text.NormalizationForm.FormKC);
+            var rows = chapters;
+            if (int.TryParse(text.TrimStart('第').TrimEnd('章', '回', '节', '话'), out var number) && numbers.Length == chapters.Length)
+            {
+                rows = chapters.Where(row => numbers[row.Index] == number).ToArray();
+                if (rows.Length == 0) rows = chapters.Where(row => numbers[row.Index] is null && row.Index + 1 == number).ToArray();
+            }
+            else if (text.Length > 0)
+                rows = chapters.Where(row => row.Title.Normalize(System.Text.NormalizationForm.FormKC).Contains(text, StringComparison.OrdinalIgnoreCase)).ToArray();
+            toc.ItemsSource = rows;
+            if (text.Length == 0 && readingIndex < chapters.Length) toc.SelectedItem = chapters[readingIndex];
+            empty.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        void OpenChapter(DirectoryChapter row)
+        {
+            var index = Array.IndexOf(readerChapters, row.Chapter);
+            if (index < 0 || readerBusy) return;
             readerSplit.IsPaneOpen = false;
-            if (index >= 0) _ = RunAsync(() => ReadChapterAsync(index));
+            _ = RunAsync(() => ReviewChapterAsync(row.Chapter));
+        }
+        query.TextChanged += (_, _) => Filter();
+        query.KeyDown += (_, e) =>
+        {
+            if (e.Key == Windows.System.VirtualKey.Enter && toc.Items.Count == 1 && toc.Items[0] is DirectoryChapter row)
+            { e.Handled = true; OpenChapter(row); }
         };
+        toc.ItemClick += (_, e) => { if (e.ClickedItem is DirectoryChapter row) OpenChapter(row); };
         if (toc.SelectedItem is not null) toc.Loaded += (_, _) => toc.ScrollIntoView(toc.SelectedItem);
-        tabs.Items.Add(new PivotItem { Header = "目录", Content = toc });
+        var directory = Ui.Rows("Auto,Auto,*", query, empty, toc);
+        empty.Visibility = chapters.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        _ = RunAsync(async () =>
+        {
+            var result = await engine.RunAsync("chapterNumbers", new()
+            {
+                ["titles"] = new JsonArray(chapters.Select(row => (JsonNode?)JsonValue.Create(row.Title)).ToArray())
+            });
+            if (result is JsonArray values) numbers = values.Select(value => value?.GetValue<int>()).ToArray();
+            if (query.Text.Length > 0) Filter();
+        });
+        tabs.Items.Add(new PivotItem { Header = "目录", Content = directory });
         var items = store.State["bookmarks"].Objects().Where(b => b.S("bookId") == readerBook.S("id")).OrderByDescending(b => b.D("at")).ToArray();
         var bookmarks = new ListView { IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None, ItemsSource = items.Select(b => new BookmarkRow(b)).ToArray(),
             ItemTemplate = Ui.Template("""<TextBlock Text="{Binding Title}" Padding="6,9" TextWrapping="Wrap"/>""") };
@@ -505,6 +557,49 @@ public sealed partial class MainWindow
         readerSplit.IsPaneOpen = true;
     }
 
+    private void UpdateReviewActions()
+    {
+        if (readerReviewActions is not null)
+            readerReviewActions.Visibility = reviewOrigin is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private async Task ReviewChapterAsync(JsonObject chapter)
+    {
+        if (readerBook is null || readerBusy) return;
+        if (reviewOrigin is null)
+        {
+            var session = readerSession;
+            await CaptureReadingPositionAsync();
+            if (session != readerSession || readerBusy || readingIndex >= readerChapters.Length) return;
+            await FlushReadingProgressAsync();
+            if (session != readerSession || readerBusy) return;
+            reviewOrigin = (readerChapters[readingIndex], readingPercent, readingAnchor);
+            UpdateReviewActions();
+        }
+        var index = Array.IndexOf(readerChapters, chapter);
+        if (index >= 0) await ReadChapterAsync(index);
+    }
+
+    private async Task ReturnFromReviewAsync()
+    {
+        if (readerBusy || reviewOrigin is not { } origin) return;
+        var index = Array.IndexOf(readerChapters, origin.Chapter);
+        if (index < 0) { ShowNotice("暂时找不到原来阅读的章节", true); return; }
+        await ReadChapterAsync(index, origin.Percent, origin.Anchor, returnFromReview: true);
+    }
+
+    private async Task ContinueFromReviewAsync()
+    {
+        if (readerBusy || reviewOrigin is null || readerWeb?.Visibility != Visibility.Visible) return;
+        var session = readerSession;
+        await CaptureReadingPositionAsync();
+        if (session != readerSession || readerBusy || reviewOrigin is null) return;
+        reviewOrigin = null;
+        UpdateReviewActions();
+        progressDirty = true;
+        await FlushReadingProgressAsync();
+    }
+
     private async Task AddBookmarkAsync()
     {
         if (readerBook is null || readerBusy || readerChapters.Length <= readingIndex) return;
@@ -525,7 +620,7 @@ public sealed partial class MainWindow
     private static JsonObject NewProgress(int index, string title, double percent) => new() { ["ci"] = index, ["title"] = title, ["pct"] = percent, ["at"] = J.Now };
     private async Task FlushReadingProgressAsync()
     {
-        if (!progressDirty || readerBook is null || readerBook.Parent is null || readingIndex >= readerChapters.Length) return;
+        if (!progressDirty || reviewOrigin is not null || readerBook is null || readerBook.Parent is null || readingIndex >= readerChapters.Length) return;
         progressDirty = false;
         var progress = NewProgress(readingIndex, readerChapters[readingIndex].S("title"), readingPercent);
         if (readingAnchor is not null) progress["anchor"] = readingAnchor.DeepClone();
@@ -543,6 +638,8 @@ public sealed partial class MainWindow
         ResetRenderedChapters();
         readingToken = "";
         readerBook = null;
+        reviewOrigin = null;
+        UpdateReviewActions();
         readerBusy = false;
         readerChapters = [];
         localChapters = null;
@@ -596,6 +693,11 @@ public sealed partial class MainWindow
         }
         else await ReaderScriptAsync("settings", ReadingAppearance());
     }
+}
+
+public sealed record DirectoryChapter(JsonObject Chapter, int Index)
+{
+    public string Title => Chapter.S("title");
 }
 
 public sealed record BookmarkRow(JsonObject Bookmark)

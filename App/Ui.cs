@@ -11,6 +11,15 @@ namespace Legado.UI3;
 
 static class Ui
 {
+    private static readonly SolidColorBrush[] CoverPalette =
+    [
+        new(Windows.UI.Color.FromArgb(255, 39, 67, 95)),
+        new(Windows.UI.Color.FromArgb(255, 43, 76, 73)),
+        new(Windows.UI.Color.FromArgb(255, 77, 65, 98)),
+        new(Windows.UI.Color.FromArgb(255, 94, 67, 55)),
+        new(Windows.UI.Color.FromArgb(255, 49, 73, 97))
+    ];
+    public static Brush CoverTint(string name) => CoverPalette[name.Take(32).Sum(character => character) % CoverPalette.Length];
     public static Brush Brush(string key) => (Brush)Application.Current.Resources[key];
     public static TextBlock Text(string value, double size = 14, bool muted = false) => new()
     {
@@ -65,14 +74,6 @@ static class Ui
 
 public sealed class BookRow : INotifyPropertyChanged
 {
-    private static readonly SolidColorBrush[] CoverPalette =
-    [
-        new(Windows.UI.Color.FromArgb(255, 39, 67, 95)),
-        new(Windows.UI.Color.FromArgb(255, 43, 76, 73)),
-        new(Windows.UI.Color.FromArgb(255, 77, 65, 98)),
-        new(Windows.UI.Color.FromArgb(255, 94, 67, 55)),
-        new(Windows.UI.Color.FromArgb(255, 49, 73, 97))
-    ];
     public JsonObject Data { get; }
     public string Id => Data.S("id");
     public string Name => Data.S("name", "未命名");
@@ -82,7 +83,7 @@ public sealed class BookRow : INotifyPropertyChanged
     public string Progress { get; private set; } = "";
     public string ProgressLabel => Progress.Length > 0 ? Progress : "未读";
     public string ReadLabel => Progress.Length > 0 ? "继续阅读" : "开始阅读";
-    public Brush CoverTint => CoverPalette[Name.Take(32).Sum(character => character) % CoverPalette.Length];
+    public Brush CoverTint => Ui.CoverTint(Name);
     public double Percent { get; private set; }
     public event PropertyChangedEventHandler? PropertyChanged;
     public BookRow(JsonObject data, JsonObject progress)
