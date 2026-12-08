@@ -20,6 +20,8 @@ public sealed partial class MainWindow
     private FrameworkElement? readerSettingsPane;
     private FrameworkElement? readerTop, readerBottom, readerError;
     private FrameworkElement? readerReviewActions;
+    private Button? readerBack;
+    private bool readerOpenedFromSearch;
     private TextBlock? readerTitle, readerPosition;
     private Button? readerPrevious, readerNext, readerSpeech;
     private MenuFlyoutItem? readerSwitch, readerFullScreen;
@@ -55,11 +57,16 @@ public sealed partial class MainWindow
         readerSwitch.Click += (_, _) => { if (readerBook is { } book) _ = RunAsync(() => SwitchSourceAsync(book)); };
         readerFullScreen = new MenuFlyoutItem { Text = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen ? "退出全屏" : "全屏" };
         readerFullScreen.Click += (_, _) => ToggleFullScreen();
-        var actions = new MenuFlyout { Items = { readerSwitch, readerFullScreen } };
+        var restartSpeech = new MenuFlyoutItem { Text = "从这段开始" };
+        restartSpeech.Click += (_, _) => StartSpeech();
+        readerSpeechStopMenu = new MenuFlyoutItem { Text = "停止朗读", IsEnabled = false };
+        readerSpeechStopMenu.Click += (_, _) => StopSpeech();
+        var actions = new MenuFlyout { Items = { restartSpeech, readerSpeechStopMenu, readerSwitch, readerFullScreen } };
         var more = new Button { Content = new FontIcon { Glyph = "\uE712", FontSize = 16 }, Flyout = actions };
         AutomationProperties.SetName(more, "更多阅读操作");
         ToolTipService.SetToolTip(more, "更多阅读操作");
-        readerTop = Ui.Columns("Auto,*,Auto", ActionButton("返回书架", CloseReaderAsync), readerTitle,
+        readerBack = ActionButton("返回书架", CloseReaderAsync);
+        readerTop = Ui.Columns("Auto,*,Auto", readerBack, readerTitle,
             Ui.AdaptiveCommands(directory, bookmark, typography, readerSpeech, more));
         readerTop.Margin = new(16, 8, 16, 6);
         readerPrevious = ActionButton("上一章", () => StepReaderAsync(-1));
@@ -116,12 +123,13 @@ public sealed partial class MainWindow
         progressTimer.Start();
     }
 
-    private async Task OpenReaderAsync(JsonObject book, int? chapter = null, double? percent = null)
+    private async Task OpenReaderAsync(JsonObject book, int? chapter = null, double? percent = null, bool fromSearch = false)
     {
         if (readerBook is null)
         {
             readerWasFullScreen = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
             returnToShelf = captureShelfPosition?.Invoke(book);
+            readerOpenedFromSearch = fromSearch && currentPage == "search";
         }
         if (readerBook is not null && !ReferenceEquals(readerBook, book))
         {
@@ -156,6 +164,7 @@ public sealed partial class MainWindow
             if (readerSurface is not null) readerSurface.Visibility = Visibility.Visible;
             await readerInitialization;
             if (session != readerSession) return;
+            readerBack!.Content = readerOpenedFromSearch ? "返回搜索" : "返回书架";
             readerSplit!.IsPaneOpen = false;
             readerSwitch!.Visibility = book.S("kind") == "local" ? Visibility.Collapsed : Visibility.Visible;
             readerTitle!.Text = book.S("name");
@@ -269,12 +278,14 @@ public sealed partial class MainWindow
         public Uri Url { get; } = url;
     }
 
-    private async Task ReadChapterAsync(int index, double percent = 0, JsonObject? anchor = null, bool returnFromReview = false)
+    private async Task ReadChapterAsync(int index, double percent = 0, JsonObject? anchor = null, bool returnFromReview = false,
+        SpeechPlayback? narration = null)
     {
         var book = readerBook;
         if (book is null || readerChapters.Length == 0) throw new IOException("目录为空，请重试或换源");
         if (index < 0 || index >= readerChapters.Length) { ShowNotice(index < 0 ? "已经是第一章" : "已经是最后一章"); return; }
-        StopSpeech();
+        if (narration is not null && !ReferenceEquals(speech, narration)) return;
+        if (narration is null) StopSpeech();
         var session = ++readerSession;
         var displayedToken = readingToken;
         readingToken = "";
@@ -361,6 +372,7 @@ public sealed partial class MainWindow
             case "bookmark": _ = RunAsync(AddBookmarkAsync); break;
             case "fullscreen": ToggleFullScreen(); break;
             case "toggleBars": SetReaderBars(readerTop!.Visibility != Visibility.Visible); break;
+            case "speechMenu" when !readerBusy: ShowParagraphSpeechMenu(message); break;
             case "font": _ = RunAsync(() => AdjustReaderFontAsync(Math.Sign(message.I("direction")))); break;
         }
     }
@@ -399,7 +411,7 @@ public sealed partial class MainWindow
             await OpenWebPageAsync(originalPage, fromShelf: true);
         }));
         if (readerBook is { } book && book.S("kind") != "local") actions.Add(ActionButton("换源", () => SwitchSourceAsync(book)));
-        actions.Add(ActionButton("返回书架", CloseReaderAsync));
+        actions.Add(ActionButton(readerOpenedFromSearch ? "返回搜索" : "返回书架", CloseReaderAsync));
         SetReaderStatus(Ui.Text(description), Ui.AdaptiveCommands(actions.ToArray()));
     }
     private void SetReaderStatus(params UIElement[] children)
@@ -648,6 +660,9 @@ public sealed partial class MainWindow
         navigation.Visibility = Visibility.Visible;
         var restore = returnToShelf;
         returnToShelf = null;
+        var returnToSearch = readerOpenedFromSearch;
+        readerOpenedFromSearch = false;
+        if (returnToSearch && currentPage == "search") return;
         if (restore is null) SelectPage("shelf");
         else restore();
     }

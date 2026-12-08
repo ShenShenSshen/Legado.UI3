@@ -83,6 +83,8 @@ public sealed class BookRow : INotifyPropertyChanged
     public string Progress { get; private set; } = "";
     public string ProgressLabel => Progress.Length > 0 ? Progress : "未读";
     public string ReadLabel => Progress.Length > 0 ? "继续阅读" : "开始阅读";
+    public string NewChapters => Data.I("tocAdded") is > 0 and var count ? $"新增 {count} 章" : "";
+    public Visibility NewChaptersVisibility => NewChapters.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     public Brush CoverTint => Ui.CoverTint(Name);
     public double Percent { get; private set; }
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -97,7 +99,8 @@ public sealed class BookRow : INotifyPropertyChanged
         Chapter = current.S("title", "尚未阅读");
         Percent = Data.I("total") > 0 ? Math.Clamp((current.I("ci") + current.D("pct")) / Data.I("total") * 100, 0, 100) : 0;
         Progress = current is not null ? $"{Percent:0}%" : "";
-        foreach (var name in new[] { nameof(Chapter), nameof(Progress), nameof(ProgressLabel), nameof(ReadLabel), nameof(Percent) })
+        foreach (var name in new[] { nameof(Chapter), nameof(Progress), nameof(ProgressLabel), nameof(ReadLabel), nameof(Percent),
+            nameof(NewChapters), nameof(NewChaptersVisibility) })
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 }

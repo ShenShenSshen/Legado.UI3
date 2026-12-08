@@ -259,12 +259,21 @@ public sealed partial class MainWindow
             await ImportHttpVoicesAsync(input.Text);
             Reload();
         });
-        return Ui.Stack(
+        var controls = Ui.Stack(
             voiceField, endpoint,
             Ui.AdaptiveCommands(new DropDownButton { Content = "导入网络语音", Flyout = import }, ActionButton("试听", PreviewSpeechAsync), remove),
             SliderSetting("语速", "rate", .5, 2, .1, 1, data: preferences),
             pitch,
             ToggleSetting("读完自动读下一章", "autoNext", true, preferences));
+        if (reader)
+        {
+            readerSpeechToggle = ActionButton("朗读", ToggleSpeechAsync, true);
+            readerSpeechStop = new Button { Content = "停止" };
+            readerSpeechStop.Click += (_, _) => StopSpeech();
+            controls.Children.Insert(0, Ui.AdaptiveCommands(readerSpeechToggle, Button("从这段开始", () => StartSpeech()), readerSpeechStop));
+            UpdateSpeechControls();
+        }
+        return controls;
     }
 
     private async Task ImportHttpVoicesAsync(string input)

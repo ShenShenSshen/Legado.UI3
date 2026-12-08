@@ -3,8 +3,11 @@ using System.ComponentModel;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Legado.UI3.Core;
 using Windows.System;
 
@@ -30,7 +33,7 @@ public sealed partial class MainWindow
         stop.Visibility = Visibility.Collapsed;
         var list = new ListView
         {
-            ItemsSource = searchResults, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None,
+            ItemsSource = searchResults, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single,
             ItemTemplate = Ui.Template("""
                 <Grid Padding="8,10" ColumnSpacing="12">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="40"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
@@ -42,7 +45,7 @@ public sealed partial class MainWindow
                 </Grid>
                 """)
         };
-        list.ItemClick += (_, e) => { if (e.ClickedItem is SearchResult result) _ = RunAsync(() => PreviewResultAsync(result)); };
+        AutomationProperties.SetName(list, "搜索结果");
         list.ContainerContentChanging += (_, e) =>
         {
             if (e.InRecycleQueue || e.Item is not SearchResult result) return;
@@ -96,7 +99,7 @@ public sealed partial class MainWindow
                     else
                     {
                         var prefix = new[] { "https://www.bing.com/search?q=", "https://www.baidu.com/s?wd=", "https://www.sogou.com/web?query=", "https://www.so.com/s?q=" }[Math.Clamp(webEngine.SelectedIndex, 0, 3)];
-                        var groups = await engine.RunAsync("webSearch", new() { ["url"] = prefix + Uri.EscapeDataString(keyword), ["key"] = keyword });
+                        var groups = await engine.RunAsync("webSearch", new() { ["url"] = prefix + Uri.EscapeDataString(keyword), ["key"] = keyword }, token);
                         token.ThrowIfCancellationRequested();
                         foreach (var group in groups.Objects())
                             foreach (var site in group["sites"].Objects())
@@ -134,7 +137,171 @@ public sealed partial class MainWindow
             query.Loaded += (_, _) => query.Focus(FocusState.Programmatic);
         }
         var filter = Ui.Columns("Auto,*,Auto", mode, query, Ui.Row(run, stop));
-        return PageLayout(PageHeader("搜索"), filter, Ui.Row(webEngine, status), list);
+        var layout = PageLayout(PageHeader("搜索"), filter, Ui.Row(webEngine, status), SearchDetails(list));
+        layout.Unloaded += (_, _) => currentSearch?.Cancel();
+        return layout;
+    }
+
+    private Grid SearchDetails(ListView results)
+    {
+        var title = Ui.Text("", 22);
+        title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        title.MaxLines = 2;
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        var author = Ui.Text("", 13, true);
+        var cover = new Image { Width = 54, Height = 72, Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill };
+        cover.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetAccessibilityView(cover, AccessibilityView.Raw);
+        var heading = Ui.Columns("Auto,*", cover, Ui.Stack(title, author));
+        ((StackPanel)heading.Children[1]).Spacing = 4;
+        var close = new Button { Content = "关闭", VerticalAlignment = VerticalAlignment.Top };
+        AutomationProperties.SetName(close, "关闭搜索详情");
+        var detailHeading = Ui.Columns("*,Auto", heading, close);
+        var choices = new ObservableCollection<SearchSourceChoice>();
+        var sourceList = new ListView
+        {
+            ItemsSource = choices, SelectionMode = ListViewSelectionMode.Single, MaxHeight = 116,
+            ItemTemplate = Ui.Template("""<TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" Padding="0,2"/>""")
+        };
+        AutomationProperties.SetName(sourceList, "可选来源");
+        var intro = Ui.Text("", 13, true);
+        intro.MaxLines = 3;
+        intro.TextTrimming = TextTrimming.CharacterEllipsis;
+        var message = Ui.Text("", 13, true);
+        AutomationProperties.SetLiveSetting(message, AutomationLiveSetting.Polite);
+        var chapters = new ListView { SelectionMode = ListViewSelectionMode.Single };
+        AutomationProperties.SetName(chapters, "来源目录");
+        JsonObject? loadedBook = null;
+        CancellationTokenSource? loading = null;
+        SearchResult? active = null;
+        bool wide = false, showing = false;
+        var retry = new Button { Content = "重试" };
+        retry.Visibility = Visibility.Collapsed;
+        var webpage = ActionButton("打开网页", async () =>
+        {
+            if (sourceList.SelectedItem is SearchSourceChoice source)
+                await OpenWebPageAsync(Network.WebUri(source.Hit.S("bookUrl")));
+        });
+        webpage.Visibility = Visibility.Collapsed;
+        var trial = ActionButton("试读", async () =>
+        {
+            if (loadedBook is { } book) await OpenReaderAsync(book, Math.Max(0, chapters.SelectedIndex), 0, fromSearch: true);
+        }, true);
+        var add = ActionButton("加入书架", async () =>
+        {
+            if (loadedBook is { } book) await AddPreviewToShelfAsync(book);
+        });
+        trial.IsEnabled = add.IsEnabled = false;
+        var details = Ui.Rows("Auto,Auto,Auto,Auto,*,Auto", detailHeading, sourceList, intro, message, chapters,
+            Ui.AdaptiveCommands(trial, add, webpage, retry));
+        details.RowSpacing = 8;
+        var panel = Ui.Panel(details);
+        panel.Padding = new Thickness(14);
+        var cardBackground = panel.Background;
+        panel.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetName(panel, "搜索书籍详情");
+        var layout = Ui.Columns("*,Auto", results, panel);
+        layout.ColumnSpacing = 0;
+
+        void Arrange()
+        {
+            wide = layout.ActualWidth >= 780;
+            close.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
+            Grid.SetColumn(panel, wide ? 1 : 0);
+            Grid.SetColumnSpan(panel, wide ? 1 : 2);
+            panel.Width = wide ? Math.Clamp(layout.ActualWidth * .46, 350, 520) : double.NaN;
+            panel.Background = wide ? cardBackground : Ui.Brush("SolidBackgroundFillColorBaseBrush");
+            panel.Margin = wide ? new Thickness(12, 0, 0, 0) : new Thickness(0);
+            panel.HorizontalAlignment = HorizontalAlignment.Stretch;
+            panel.VerticalAlignment = wide ? VerticalAlignment.Stretch : VerticalAlignment.Bottom;
+            panel.Height = wide ? double.NaN : Math.Max(120, Math.Min(490, layout.ActualHeight - 8));
+            panel.Visibility = active is not null && (wide || showing) ? Visibility.Visible : Visibility.Collapsed;
+        }
+        void ShowDetail(bool show)
+        {
+            showing = show;
+            Arrange();
+            if (!show) results.Focus(FocusState.Programmatic);
+        }
+        void SyncSources(object? sender, PropertyChangedEventArgs args)
+        {
+            if (!ReferenceEquals(active, sender) || active is null) return;
+            for (int i = choices.Count; i < active.Hits.Count; i++) choices.Add(new(active.Hits[i]));
+        }
+        void SelectResult(SearchResult? result)
+        {
+            if (ReferenceEquals(active, result)) { if (result is not null) ShowDetail(true); return; }
+            if (active is not null) active.PropertyChanged -= SyncSources;
+            active = result;
+            loading?.Cancel();
+            loadedBook = null;
+            sourceList.SelectedIndex = -1;
+            choices.Clear();
+            if (result is not null)
+            {
+                title.Text = result.Name;
+                author.Text = result.Hits[0].S("author", "作者未知");
+                cover.Source = result.Cover is { } address ? new BitmapImage(new Uri(address)) { DecodePixelWidth = 108 } : null;
+                cover.Visibility = cover.Source is null ? Visibility.Collapsed : Visibility.Visible;
+                result.PropertyChanged += SyncSources;
+                SyncSources(result, new(nameof(SearchResult.Detail)));
+                sourceList.SelectedIndex = 0;
+            }
+            ShowDetail(result is not null);
+        }
+        async Task LoadSourceAsync(SearchSourceChoice source)
+        {
+            loading?.Cancel();
+            using var operation = new CancellationTokenSource();
+            loading = operation;
+            var token = operation.Token;
+            loadedBook = null;
+            chapters.ItemsSource = null;
+            trial.IsEnabled = add.IsEnabled = false;
+            intro.Text = source.Hit.S("intro").Trim();
+            intro.Visibility = intro.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            message.Text = "正在载入目录…";
+            retry.Visibility = Visibility.Collapsed;
+            webpage.Visibility = source.Hit.S("kind") == "web" ? Visibility.Visible : Visibility.Collapsed;
+            try
+            {
+                await initialization.WaitAsync(token);
+                var book = await BuildOnlineBookAsync(source.Hit, cancellation: token);
+                if (token.IsCancellationRequested || !ReferenceEquals(sourceList.SelectedItem, source)) return;
+                loadedBook = book;
+                intro.Text = book.S("intro").Trim();
+                intro.Visibility = intro.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+                var contents = book["chapters"].Objects().Select(chapter => chapter.S("title")).ToArray();
+                chapters.ItemsSource = contents;
+                chapters.SelectedIndex = contents.Length == 0 ? -1 : 0;
+                message.Text = contents.Length == 0 ? "暂时无法获取目录" : "目录";
+                trial.IsEnabled = contents.Length > 0;
+                add.IsEnabled = true;
+            }
+            catch (Exception error)
+            {
+                if (token.IsCancellationRequested) return;
+                message.Text = "目录加载失败：" + error.Message;
+                retry.Visibility = Visibility.Visible;
+            }
+            finally { if (ReferenceEquals(loading, operation)) loading = null; }
+        }
+
+        results.SelectionChanged += (_, _) => SelectResult(results.SelectedItem as SearchResult);
+        results.ItemClick += (_, e) => SelectResult(e.ClickedItem as SearchResult);
+        close.Click += (_, _) => ShowDetail(false);
+        retry.Click += (_, _) => { if (sourceList.SelectedItem is SearchSourceChoice source) _ = LoadSourceAsync(source); };
+        sourceList.SelectionChanged += (_, _) =>
+        {
+            if (sourceList.SelectedItem is SearchSourceChoice source) _ = LoadSourceAsync(source);
+        };
+        layout.SizeChanged += (_, _) => Arrange();
+        layout.Unloaded += (_, _) =>
+        {
+            if (active is not null) active.PropertyChanged -= SyncSources;
+            loading?.Cancel();
+        };
+        return layout;
     }
 
     private void AddSearchHit(JsonObject hit)
@@ -229,16 +396,22 @@ public sealed partial class MainWindow
         var action = await DialogAsync(book.S("name"), Ui.Scroll(details), "加入书架", contents.Length > 0 ? "试读" : null);
         if (action == ContentDialogResult.Primary)
         {
-            var exists = store.Books.Objects().Any(b => b.S("bookUrl") == book.S("bookUrl"));
-            if (exists) { ShowNotice("这本书已在书架"); return; }
-            store.Books.Add(book);
-            await store.SaveAsync();
-            ShowNotice($"已加入《{book.S("name")}》");
+            await AddPreviewToShelfAsync(book);
         }
         else if (action == ContentDialogResult.Secondary) await OpenReaderAsync(book, Math.Max(0, chapters.SelectedIndex), 0);
     }
 
-    private async Task<JsonObject> BuildOnlineBookAsync(JsonObject hit, JsonObject? inspected = null)
+    private async Task AddPreviewToShelfAsync(JsonObject book)
+    {
+        if (store.Books.Objects().Any(item => item.S("bookUrl") == book.S("bookUrl")))
+        { ShowNotice("这本书已在书架"); return; }
+        store.Books.Add(book);
+        try { await store.SaveAsync(); }
+        catch { store.Books.Remove(book); throw; }
+        ShowNotice($"已加入《{book.S("name")}》");
+    }
+
+    private async Task<JsonObject> BuildOnlineBookAsync(JsonObject hit, JsonObject? inspected = null, CancellationToken cancellation = default)
     {
         var web = hit.S("kind") == "web";
         var book = new JsonObject
@@ -249,7 +422,7 @@ public sealed partial class MainWindow
             ["groupId"] = "g_default", ["createdAt"] = J.Now, ["updatedAt"] = J.Now, ["chapters"] = new JsonArray()
         };
         if (web && inspected is not null) ApplyWebRules(book, inspected, Network.WebUri(book.S("bookUrl")), book.S("bookUrl"));
-        else await FetchTocAsync(book);
+        else await FetchTocAsync(book, cancellation);
         return book;
     }
 
@@ -274,13 +447,13 @@ public sealed partial class MainWindow
         return origin.Length > 0 ? store.Sources.Objects().FirstOrDefault(s => s.S("url").TrimEnd('/').Equals(origin, StringComparison.OrdinalIgnoreCase) && s.S("name") == name) : null;
     }
 
-    private async Task<JsonArray> FetchTocAsync(JsonObject book)
+    private async Task<JsonArray> FetchTocAsync(JsonObject book, CancellationToken cancellation = default)
     {
         var url = Network.WebUri(book.S("bookUrl"));
         JsonArray chapters;
         if (book.S("kind") is "web" or "comic")
         {
-            var page = await engine.RunAsync("sniff", new() { ["url"] = url.AbsoluteUri });
+            var page = await engine.RunAsync("sniff", new() { ["url"] = url.AbsoluteUri }, cancellation);
             if (page.B("serp")) throw new IOException("请使用具体的书籍页面链接");
             var data = page?["d"] as JsonObject ?? throw new IOException("该页面无法读取");
             return ApplyWebRules(book, data, url, page.S("url", url.AbsoluteUri));
@@ -289,14 +462,14 @@ public sealed partial class MainWindow
         {
             var source = SourceForBook(book) ?? throw new IOException("书源已移除或不可用，请换源");
             var request = new JsonObject { ["source"] = source.DeepClone(), ["url"] = url.AbsoluteUri, ["expect"] = book.I("total") };
-            var selected = await engine.RunAsync("toc", request);
+            var selected = await engine.RunAsync("toc", request, cancellation);
             var preferred = book.S("tocUrl");
             if (Uri.TryCreate(preferred, UriKind.Absolute, out var preferredUri) && preferredUri != url && (selected?["chapters"] as JsonArray)?.Count < book.I("total"))
             {
                 try
                 {
                     request["url"] = preferredUri.AbsoluteUri;
-                    var fallback = await engine.RunAsync("toc", request);
+                    var fallback = await engine.RunAsync("toc", request, cancellation);
                     if ((fallback?["chapters"] as JsonArray)?.Count > (selected?["chapters"] as JsonArray)?.Count) selected = fallback;
                 }
                 catch (IOException) { }
@@ -351,15 +524,27 @@ public sealed partial class MainWindow
         return Math.Clamp(match?.GetValue<int>() ?? previous, 0, chapters.Count - 1);
     }
 
-    private async Task<JsonArray> RefreshTocAsync(JsonObject book)
+    private async Task<JsonArray> RefreshTocAsync(JsonObject book, bool shelfCheck = false)
     {
         await initialization;
-        var progress = store.Progress[book.S("id")];
+        var oldChapters = book["chapters"] as JsonArray;
         var oldTotal = book.I("total");
         var copy = book.Copy();
         var chapters = await FetchTocAsync(copy);
         if (chapters.Count == 0) throw new IOException("没有获取到目录");
+        var progress = store.Progress[book.S("id")];
         var match = progress is null ? 0 : await ChapterMatchAsync(chapters, progress.S("title"), progress.I("ci"), oldTotal);
+        if (shelfCheck)
+        {
+            if (closing || !store.Books.Contains(book) || !ReferenceEquals(oldChapters, book["chapters"]) ||
+                !ReferenceEquals(progress, store.Progress[book.S("id")]) ||
+                ReferenceEquals(readerBook, book) || book.S("bookUrl") != copy.S("bookUrl") || book.S("sourceId") != copy.S("sourceId"))
+                throw new IOException("书籍状态已变动，请稍后重新检查");
+            var added = CountNewShelfChapters(oldChapters, chapters);
+            copy["tocCheckedAt"] = J.Now;
+            copy["tocAdded"] = added is { } count ? JsonValue.Create(count) : null;
+            if (oldChapters is { Count: > 0 } && !(added > 0)) copy["updatedAt"] = book["updatedAt"]?.DeepClone();
+        }
         foreach (var (key, value) in copy) book[key] = value?.DeepClone();
         if (progress is JsonObject position)
         {
@@ -368,6 +553,23 @@ public sealed partial class MainWindow
         }
         if (book.Parent is not null) await store.SaveAsync();
         return (JsonArray)book["chapters"]!;
+    }
+
+    private static int? CountNewShelfChapters(JsonArray? old, JsonArray current)
+    {
+        var previous = old.Objects().ToArray();
+        if (previous.Length == 0) return null;
+        var urls = previous.Select(chapter => chapter.S("url")).Where(url => url.Length > 0).ToHashSet(StringComparer.Ordinal);
+        var titles = previous.Select(chapter => BookIdentityText(chapter.S("title"))).Where(title => title.Length > 0).ToHashSet();
+        var tail = previous[^1];
+        var tailUrl = tail.S("url");
+        var tailTitle = BookIdentityText(tail.S("title"));
+        var chapters = current.Objects().ToArray();
+        var end = tailUrl.Length > 0 ? Array.FindLastIndex(chapters, chapter => chapter.S("url") == tailUrl) : -1;
+        if (end < 0 && tailTitle.Length > 0)
+            end = Array.FindLastIndex(chapters, chapter => BookIdentityText(chapter.S("title")) == tailTitle);
+        return end < 0 ? null : chapters.Skip(end + 1).Count(chapter =>
+            !urls.Contains(chapter.S("url")) && !titles.Contains(BookIdentityText(chapter.S("title"))));
     }
 
     private async Task SwitchSourceAsync(JsonObject book)
@@ -463,6 +665,8 @@ public sealed partial class MainWindow
 
             foreach (var key in new[] { "kind", "bookUrl", "tocUrl", "sourceId", "sourceName", "origin", "originName", "chapters", "total", "updatedAt" })
                 book[key] = preview.Book[key]?.DeepClone();
+            book.Remove("tocCheckedAt");
+            book.Remove("tocAdded");
             if (book.Parent is not null)
             {
                 store.Progress[book.S("id")] = NewProgress(preview.Index, target.S("title"), position);
@@ -508,6 +712,12 @@ public sealed record SwitchHit(JsonObject Data)
 {
     public string Name => Data.S("name");
     public string Description => Data.S("sourceName") + "  ·  " + Data.S("author");
+}
+
+public sealed record SearchSourceChoice(JsonObject Hit)
+{
+    public string Name => Hit.S("sourceName") is { Length: > 0 } name ? name :
+        Uri.TryCreate(Hit.S("bookUrl"), UriKind.Absolute, out var uri) ? uri.Host : "来源未命名";
 }
 
 public sealed class SearchResult(JsonObject hit) : INotifyPropertyChanged

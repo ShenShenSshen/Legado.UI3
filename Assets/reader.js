@@ -251,11 +251,12 @@
         }
       }
     },
-    firstVisible(ci) {
+    speechStart() {
       const view = viewport.getBoundingClientRect();
-      const blocks = book.querySelectorAll('.chapter[data-ci="' + ci + '"] p[data-index]');
+      const blocks = book.querySelectorAll('.chapter p[data-index]');
       const visible = [...blocks].find(p => [...p.getClientRects()].some(r => r.bottom > view.top && r.top < view.bottom && r.right > view.left && r.left < view.right));
-      return visible ? Number(visible.dataset.index) : 0;
+      return visible ? { ci:Number(visible.closest('.chapter').dataset.ci), index:Number(visible.dataset.index) }
+        : { ci:Number(activeChapter()?.dataset.ci), index:0 };
     }
   };
   viewport.addEventListener('scroll', () => {
@@ -304,6 +305,13 @@
       if (e.clientX > innerWidth * .8) { reader.step(1); return; }
     }
     post({ type:'toggleBars' });
+  });
+  viewport.addEventListener('contextmenu', e => {
+    const paragraph = e.target.closest('p[data-index]');
+    const chapter = paragraph?.closest('.chapter');
+    if (!chapter || !paragraph.textContent.trim()) return;
+    e.preventDefault();
+    post({ type:'speechMenu', ci:Number(chapter.dataset.ci), index:Number(paragraph.dataset.index), x:e.clientX, y:e.clientY });
   });
   chrome.webview.postMessage({ ready:true });
 })();

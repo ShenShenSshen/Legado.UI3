@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -18,6 +19,7 @@ public sealed partial class MainWindow
     private string shelfGroup = "", shelfKind = "", shelfSelected = "", shelfQuery = "";
     private Func<JsonObject, Action>? captureShelfPosition;
     private Action? returnToShelf;
+    private readonly HashSet<string> checkingShelfBooks = new(StringComparer.Ordinal);
 
     private FrameworkElement ShelfPage()
     {
@@ -33,7 +35,8 @@ public sealed partial class MainWindow
 
         var search = new TextBox { Width = 190, PlaceholderText = "搜索书架", Text = shelfQuery };
         AutomationProperties.SetName(search, "搜索书架");
-        var header = PageHeader("书架", Ui.Row(search, add));
+        var headerActions = Ui.Row(search, add);
+        var header = PageHeader("书架", headerActions);
         ((TextBlock)header.Children[0]).FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         var groupList = store.State["groups"].Objects().ToArray();
         var groups = Ui.Combo(new[] { "全部分组" }.Concat(groupList.Select(group => group.S("name"))),
@@ -63,6 +66,8 @@ public sealed partial class MainWindow
                   </Border>
                   <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                   <TextBlock Text="{Binding Author}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock Text="{Binding NewChapters}" Visibility="{Binding NewChaptersVisibility}"
+                             FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
                 </StackPanel>
                 """)
         };
@@ -75,7 +80,11 @@ public sealed partial class MainWindow
                   <Grid ColumnSpacing="10">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="26"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                     <Border Height="36" CornerRadius="3" Background="{Binding CoverTint}"><Image Source="{Binding Cover}" Stretch="UniformToFill" AutomationProperties.AccessibilityView="Raw"/></Border>
-                    <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Text="{Binding NewChapters}" Visibility="{Binding NewChaptersVisibility}"
+                                 FontSize="12" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                    </StackPanel>
                   </Grid>
                   <TextBlock Grid.Column="1" Text="{Binding Author}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="2" Text="{Binding Chapter}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -237,6 +246,15 @@ public sealed partial class MainWindow
         search.TextChanged += (_, _) => Refresh();
         sort.SelectionChanged += (_, _) => { store.Settings["shelfSort"] = SortKeys[Math.Max(0, sort.SelectedIndex)]; SaveSoon(); Refresh(); };
         split.SizeChanged += (_, _) => ArrangeDetails();
+        if (books.Any(row => row.Data.S("kind") == "online"))
+            headerActions.Children.Insert(1, ActionButton("批量检查更新", () => ChooseShelfUpdatesAsync(
+                (listVisible ? (ListViewBase)list : covers).Items.OfType<BookRow>().Where(row => row.Data.S("kind") == "online").ToArray(),
+                row =>
+                {
+                    if (!ReferenceEquals(selected, row)) return;
+                    details.Tag = null;
+                    ArrangeDetails();
+                })));
         UpdateView();
         Refresh();
         captureShelfPosition = book =>
@@ -328,12 +346,27 @@ public sealed partial class MainWindow
         chapter.TextTrimming = TextTrimming.CharacterEllipsis;
         var reading = Ui.Stack(chapter);
         reading.Spacing = 8;
-        if (row.Progress.Length > 0) reading.Children.Add(Ui.Columns("*,Auto", progress, Ui.Text(row.Progress, 13, true)));
+        var progressLabel = Ui.Text(row.Progress, 13, true);
+        if (row.Progress.Length > 0) reading.Children.Add(Ui.Columns("*,Auto", progress, progressLabel));
         var read = ActionButton(row.ReadLabel, () => { dismiss?.Invoke(); return OpenReaderAsync(row.Data); }, true);
         read.HorizontalAlignment = HorizontalAlignment.Stretch;
         read.HorizontalContentAlignment = HorizontalAlignment.Center;
         var content = Ui.Stack(cover, names, reading, read);
         content.Padding = new(2, 5, 4, 12);
+        if (row.Data.S("kind") == "online")
+        {
+            var latest = Ui.Text(ShelfUpdateText(row.Data), 13, true);
+            AutomationProperties.SetLiveSetting(latest, AutomationLiveSetting.Polite);
+            content.Children.Add(Ui.Stack(latest, ActionButton("更新目录", async () =>
+            {
+                await CheckShelfBookAsync(row.Data);
+                row.UpdateReadingProgress(store.Progress);
+                latest.Text = ShelfUpdateText(row.Data);
+                chapter.Text = row.Chapter;
+                progress.Value = row.Percent;
+                progressLabel.Text = row.Progress;
+            })));
+        }
         if (row.Data.S("intro") is { Length: > 0 } intro)
         {
             var summary = Ui.Text(intro.Trim(), 13, true);
@@ -348,6 +381,66 @@ public sealed partial class MainWindow
         var item = new MenuFlyoutItem { Text = caption };
         item.Click += (_, _) => _ = RunAsync(action);
         menu.Items.Add(item);
+    }
+
+    private static string ShelfUpdateText(JsonObject book)
+    {
+        var chapter = book["chapters"].Objects().LastOrDefault().S("title");
+        var latest = chapter.Length > 0 ? $"最新章  {chapter}" : "";
+        var checkedText = book["tocCheckedAt"] is null ? "" :
+            book["tocAdded"] is null ? "目录已刷新" :
+            book.I("tocAdded") is > 0 and var added ? $"新增 {added} 章" : "暂无新章";
+        return string.Join("\n", new[] { checkedText, latest }.Where(line => line.Length > 0));
+    }
+
+    private async Task CheckShelfBookAsync(JsonObject book)
+    {
+        var id = book.S("id");
+        if (!checkingShelfBooks.Add(id)) throw new IOException("这本书正在检查更新");
+        try { await RefreshTocAsync(book, shelfCheck: true); }
+        finally { checkingShelfBooks.Remove(id); }
+    }
+
+    private async Task ChooseShelfUpdatesAsync(BookRow[] candidates, Action<BookRow> onChecked)
+    {
+        if (candidates.Length == 0) { ShowNotice("当前筛选结果没有可检查的在线书"); return; }
+        var selection = new ListView
+        {
+            Height = Math.Clamp(root.ActualHeight - 310, 150, 320), Width = DialogWidth(440),
+            SelectionMode = ListViewSelectionMode.Multiple, ItemsSource = candidates,
+            ItemTemplate = Ui.Template("""<TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>""")
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "批量检查更新", Content = selection, XamlRoot = root.XamlRoot,
+            PrimaryButtonText = "检查所选", CloseButtonText = "取消", IsPrimaryButtonEnabled = false
+        };
+        selection.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = selection.SelectedItems.Count > 0;
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var books = selection.SelectedItems.OfType<BookRow>().ToArray();
+        int done = 0, changed = 0, failed = 0;
+        var failures = new List<string>();
+        foreach (var row in books)
+        {
+            ShowNotice($"正在检查 {++done}/{books.Length} 本 · {row.Name}");
+            try
+            {
+                await CheckShelfBookAsync(row.Data);
+                if (row.Data.I("tocAdded") > 0) changed++;
+                row.UpdateReadingProgress(store.Progress);
+                onChecked(row);
+            }
+            catch (Exception error) when (error is IOException or TimeoutException or HttpRequestException)
+            { failed++; failures.Add($"{row.Name}：{error.Message}"); }
+        }
+        var summary = $"已检查 {done} 本，{changed} 本有新章" + (failed > 0 ? $"，{failed} 本失败" : "");
+        ShowNotice(summary, failed > 0);
+        if (failures.Count > 0)
+        {
+            var errors = Ui.Scroll(Ui.Text(string.Join("\n", failures), 13));
+            errors.MaxHeight = 320;
+            await DialogAsync(summary, errors);
+        }
     }
 
     private MenuFlyout BookMenu(JsonObject book)
@@ -366,9 +459,9 @@ public sealed partial class MainWindow
         {
             AddMenuAction(menu, "更新目录", async () =>
             {
-                var updated = await RefreshTocAsync(book);
+                await CheckShelfBookAsync(book);
                 Navigate("shelf");
-                ShowNotice($"已更新目录，共 {updated.Count} 章");
+                ShowNotice(ShelfUpdateText(book));
             });
             AddMenuAction(menu, "换源", () => SwitchSourceAsync(book));
         }

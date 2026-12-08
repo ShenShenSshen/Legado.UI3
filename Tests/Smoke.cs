@@ -193,6 +193,7 @@ public sealed partial class MainWindow
             try
             {
                 await TestNetworkVoicesAsync(baseUrl, Check);
+                await TestNarrationControlsAsync(localBook, baseUrl, Check);
                 var source = SourceImport.Normalize(new JsonObject
                 {
                     ["name"] = "测试在线源", ["url"] = baseUrl, ["searchUrl"] = "/search?q={{key}}",
@@ -212,6 +213,8 @@ public sealed partial class MainWindow
                 Check(source.S("quality") == "ok", "detection writes a usable source result");
                 var book = await BuildOnlineBookAsync(result.Objects().First());
                 Check(book.I("total") >= 3, "source engine obtains the online table of contents");
+                await TestSearchDetailsAsync(result.Objects().First(), Check);
+                await TestShelfUpdatesAsync(book, Check);
                 var beforePreview = book.Copy();
                 var alternateHit = result.Objects().First();
                 var trial = await PreviewSourceAsync(book, alternateHit, "第2章 夜里的灯火");
@@ -298,10 +301,10 @@ public sealed partial class MainWindow
                     await ReadChapterAsync(dynamicIndex, 1);
                     await ToggleSpeechAsync();
                     var firstSpeech = speech;
-                    await WaitForAsync(() => Task.FromResult(speechPlayer?.PlaybackSession.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing));
+                    await WaitForAsync(() => Task.FromResult(speech?.Player.PlaybackSession.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing));
                     Check(true, "native narration plays the already rendered dynamic chapter");
                     await WaitForAsync(async () => readingIndex == dynamicIndex + 1 && speech is not null &&
-                        !ReferenceEquals(speech, firstSpeech) && await readerWeb!.ExecuteScriptAsync("""
+                        ReferenceEquals(speech, firstSpeech) && await readerWeb!.ExecuteScriptAsync("""
                             document.querySelector('.speaking')?.closest('.chapter').querySelector('h1').textContent.startsWith('第69章')
                             """) == "true");
                     Check(true, "finishing narration continues speaking the next dynamic chapter automatically");
@@ -972,6 +975,140 @@ public sealed partial class MainWindow
         finally { searchResults.Clear(); searchByBook.Clear(); }
     }
 
+    private static void InvokeSearchShelfButton(Button button)
+    {
+        var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(button);
+        ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+    }
+
+    private async Task TestSearchDetailsAsync(JsonObject hit, Action<bool, string> check)
+    {
+        var size = AppWindow.Size;
+        JsonObject? added = null;
+        var server = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        try
+        {
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1440, 900));
+            SelectPage("search");
+            var search = (FrameworkElement)page.Content;
+            T Named<T>(string name) where T : FrameworkElement => VisualChildren<T>(search).Single(control =>
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(control) == name);
+            var results = Named<ListView>("搜索结果");
+            var sources = Named<ListView>("可选来源");
+            var chapters = Named<ListView>("来源目录");
+            var panel = Named<Border>("搜索书籍详情");
+            var close = Named<Button>("关闭搜索详情");
+            var fast = hit.Copy();
+            fast["author"] = "自动化测试作者";
+            var slow = fast.Copy();
+            slow["sourceName"] = "等待取消的目录";
+            slow["bookUrl"] = $"http://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/book";
+            AddSearchHit(slow);
+            results.SelectedIndex = 0;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var request = await server.AcceptTcpClientAsync(timeout.Token);
+            Button? trial = null;
+            await WaitForAsync(() => Task.FromResult((trial = VisualChildren<Button>(panel)
+                .FirstOrDefault(button => button.Content is "试读" && button.ActualWidth > 0)) is not null));
+            AddSearchHit(fast);
+            check(sources.Items.Count == 2 && sources.SelectedIndex == 0 && !trial!.IsEnabled,
+                "streaming search adds new sources without replacing the active source selection");
+            sources.SelectedIndex = 1;
+            await WaitForAsync(() => Task.FromResult(trial!.IsEnabled && chapters.Items.Cast<string>().Contains("第二章 灯火")));
+            check(Grid.GetColumn(panel) == 1 && panel.Visibility == Visibility.Visible && results.Items.Count == 1,
+                "wide search shows the selected source directory next to the retained results after cancelling a slow source");
+
+            chapters.SelectedIndex = 1;
+            InvokeSearchShelfButton(trial!);
+            await WaitForAsync(() => Task.FromResult(readerBook is not null && readerBack?.Content is "返回搜索" && readingIndex == 1 && readingToken.Length > 0 && !readerBusy));
+            await CloseReaderAsync();
+            check(ReferenceEquals(page.Content, search) && results.SelectedIndex == 0 && sources.SelectedIndex == 1,
+                "trial reading opens the selected chapter and returns to the same search state");
+            InvokeSearchShelfButton(VisualChildren<Button>(panel).Single(button => button.Content is "加入书架"));
+            await WaitForAsync(() => Task.FromResult(notice.Message.StartsWith("已加入《") &&
+                (added = store.Books.Objects().SingleOrDefault(book => book.S("bookUrl") == hit.S("bookUrl"))) is not null));
+            check(added!.I("total") == 5 && ReferenceEquals(page.Content, search),
+                "adding a book from search uses the selected source and keeps search open");
+
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(680, 640));
+            await WaitForAsync(() => Task.FromResult(Grid.GetColumn(panel) == 0 && close.ActualWidth > 0 && close.Visibility == Visibility.Visible));
+            InvokeSearchShelfButton(close);
+            await WaitForAsync(() => Task.FromResult(panel.Visibility == Visibility.Collapsed));
+            check(results.SelectedIndex == 0 && results.Items.Count == 1,
+                "closing narrow search details keeps the results and selected book");
+        }
+        finally
+        {
+            if (readerBook is not null) await CloseReaderAsync();
+            if (added is not null) { store.Books.Remove(added); await store.SaveAsync(); }
+            server.Stop();
+            AppWindow.Resize(size);
+            searchResults.Clear();
+            searchByBook.Clear();
+            SelectPage("shelf");
+        }
+    }
+
+    private async Task TestShelfUpdatesAsync(JsonObject book, Action<bool, string> check)
+    {
+        var size = AppWindow.Size;
+        var previousSelection = shelfSelected;
+        JsonObject WithShortToc(string id, int count)
+        {
+            var copy = book.Copy();
+            copy["id"] = id;
+            copy["name"] = id;
+            copy["chapters"] = new JsonArray(book["chapters"].Objects().Take(count).Select(chapter => chapter.DeepClone()).ToArray());
+            copy["total"] = count;
+            store.Books.Add(copy);
+            return copy;
+        }
+        var first = WithShortToc("目录检查甲", 2);
+        var second = WithShortToc("目录检查乙", 4);
+        var unselected = WithShortToc("目录检查丙", 2);
+        store.Progress[first.S("id")] = NewProgress(1, "第二章 灯火", .42);
+        try
+        {
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1440, 900));
+            shelfSelected = first.S("id");
+            SelectPage("shelf");
+            var shelf = (FrameworkElement)page.Content;
+            Button? update = null;
+            await WaitForAsync(() => Task.FromResult((update = VisualChildren<Button>(shelf).FirstOrDefault(button =>
+                button.Content is "更新目录" && button.ActualWidth > 0)) is not null));
+            InvokeSearchShelfButton(update!);
+            await WaitForAsync(() => Task.FromResult(first.I("tocAdded") == 3 && update!.IsEnabled));
+            var status = ShelfUpdateText(first);
+            check(status.Contains("新增 3 章") && status.Contains("第五章 归途") &&
+                store.Progress[first.S("id")].I("ci") == 1 && store.Progress[first.S("id")].D("pct") == .42,
+                "refreshing shelf details counts genuinely appended chapters and retains reading position");
+
+            InvokeSearchShelfButton(VisualChildren<Button>(shelf).Single(button => button.Content is "批量检查更新"));
+            ContentDialog? dialog = null;
+            await WaitForAsync(() => Task.FromResult((dialog = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                .Where(popup => popup.Child is not null).SelectMany(popup => VisualChildren<ContentDialog>(popup.Child))
+                .FirstOrDefault(item => item.Title is "批量检查更新")) is not null));
+            var picker = (ListView)dialog!.Content;
+            foreach (var row in picker.Items.OfType<BookRow>().Where(row => ReferenceEquals(row.Data, first) || ReferenceEquals(row.Data, second)))
+                picker.SelectedItems.Add(row);
+            await WaitForAsync(() => Task.FromResult(VisualChildren<Button>(dialog).Any(button => button.Content is "检查所选" && button.IsEnabled)));
+            InvokeSearchShelfButton(VisualChildren<Button>(dialog).Single(button => button.Content is "检查所选"));
+            await WaitForAsync(() => Task.FromResult(notice.Message == "已检查 2 本，1 本有新章"));
+            check(first.I("tocAdded") == 0 && second.I("tocAdded") == 1 && unselected["tocCheckedAt"] is null,
+                "batch check refreshes only the selected online books and distinguishes unchanged directories");
+        }
+        finally
+        {
+            foreach (var copy in new[] { first, second, unselected }) store.Books.Remove(copy);
+            store.Progress.Remove(first.S("id"));
+            shelfSelected = previousSelection;
+            AppWindow.Resize(size);
+            SelectPage("shelf");
+            await store.SaveAsync();
+        }
+    }
+
     private async Task TestDirectoryReviewAsync(JsonObject book, Action<bool, string> check)
     {
         var id = book.S("id");
@@ -1184,9 +1321,11 @@ public sealed partial class MainWindow
             var selected = SelectedHttpVoice()!;
             var audio = await selected.SynthesizeAsync(spoken, 1, 1, CancellationToken.None);
             check(audio.Mime == "audio/wav" && audio.Bytes.AsSpan(0, 4).SequenceEqual("RIFF"u8), "selected voice receives audio over HTTP");
-            using var player = new Windows.Media.Playback.MediaPlayer { Volume = 0 };
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-            await SpeakAsync(null, selected, player, spoken, timeout.Token);
+            using var playback = new SpeechPlayback();
+            playback.SetTimeout(TimeSpan.FromSeconds(12));
+            playback.Player.Volume = 0;
+            await SpeakAsync(null, selected, playback, spoken);
             check(true, "custom network audio plays through the native reader");
             bool redirected = false;
             try { await (selected with { Url = baseUrl + "/tts-redirect?text={{speakText}}" }).SynthesizeAsync(spoken, 1, 1, timeout.Token); }
@@ -1199,6 +1338,83 @@ public sealed partial class MainWindow
         var manual = AppStore.Prepare(JsonNode.Parse("""{"version":4,"settings":{"theme":"paper"}}""")!.AsObject());
         check(retired["settings"].S("theme") == "auto" && manual["settings"].S("theme") == "paper",
             "upgrading default paper switches to automatic while new manual choices persist");
+    }
+
+    private async Task TestNarrationControlsAsync(JsonObject book, string baseUrl, Action<bool, string> check)
+    {
+        var mode = store.Settings.S("pageMode");
+        var preferences = store.Settings["tts"]!.AsObject();
+        var voiceId = preferences.S("voiceURI");
+        var savedVoices = voiceLibrary.Load();
+        var network = HttpVoice.Parse(baseUrl + "/reader-tts.wav?text={{speakText}}").Voices.Single();
+        await voiceLibrary.SaveAsync([network]);
+        store.Settings["pageMode"] = "scroll";
+        try
+        {
+            await OpenReaderAsync(book, 0);
+            foreach (var voice in new[] { "", network.Id })
+            {
+                var system = voice.Length == 0;
+                var name = system ? "system" : "network";
+                preferences["voiceURI"] = voice;
+                await ReadChapterAsync(0);
+                await readerWeb!.ExecuteScriptAsync("""
+                    (() => {
+                        const paragraph = document.querySelector('p[data-index="44"]');
+                        paragraph.scrollIntoView({ block:'center' });
+                        const bounds = paragraph.getBoundingClientRect();
+                        paragraph.dispatchEvent(new MouseEvent('contextmenu', {
+                            bubbles:true, cancelable:true, clientX:bounds.left + 8, clientY:innerHeight / 2
+                        }));
+                    })()
+                    """);
+                MenuFlyoutItem? item = null;
+                await WaitForAsync(() => Task.FromResult((item = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                    .Where(popup => popup.Child is not null).SelectMany(popup => VisualChildren<MenuFlyoutItem>(popup.Child))
+                    .FirstOrDefault(action => action.Text == "从这段开始")) is not null));
+                var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(item!);
+                ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+                await WaitForAsync(() => Task.FromResult(speech is not null &&
+                    speech.Player.PlaybackSession.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Playing &&
+                    speech.Player.PlaybackSession.Position >= TimeSpan.FromMilliseconds(125)));
+                var current = speech!;
+                current.Player.Volume = 0;
+                var clip = current.Player.Source;
+                check(await readerWeb.ExecuteScriptAsync("document.querySelector('.speaking')?.dataset.index") == "\"44\"",
+                    $"{name} narration starts at the paragraph chosen in the reader context menu");
+
+                InvokeSearchShelfButton(readerSpeech!);
+                await WaitForAsync(() => Task.FromResult(current.IsPaused &&
+                    current.Player.PlaybackSession.PlaybackState == Windows.Media.Playback.MediaPlaybackState.Paused));
+                var pausedAt = current.Player.PlaybackSession.Position;
+                await readerWeb.ExecuteScriptAsync("""document.querySelector('p[data-index="75"]').scrollIntoView()""");
+                await Task.Delay(280);
+                check(readerSpeech!.Content is "继续朗读" && readerSpeechToggle!.Content is "继续朗读" &&
+                    ReferenceEquals(current, speech) && ReferenceEquals(clip, current.Player.Source) &&
+                    (current.Player.PlaybackSession.Position - pausedAt).Duration() < TimeSpan.FromMilliseconds(45),
+                    $"{name} narration pauses without losing its audio position when the reader scrolls");
+
+                InvokeSearchShelfButton(readerSpeech);
+                await WaitForAsync(() => Task.FromResult(current.Player.PlaybackSession.Position > pausedAt + TimeSpan.FromMilliseconds(100)));
+                check(ReferenceEquals(current, speech) && ReferenceEquals(clip, current.Player.Source) &&
+                    readerSpeech.Content is "暂停朗读" &&
+                    await readerWeb.ExecuteScriptAsync("document.querySelector('.speaking')?.dataset.index") == "\"44\"",
+                    $"{name} narration resumes the same audio and paragraph");
+
+                await ToggleSpeechAsync();
+                await ReadChapterAsync(1);
+                check(speech is null && readerSpeech.Content is "朗读" && readerSpeechStopMenu?.IsEnabled == false &&
+                    readerSpeechStop?.IsEnabled == false,
+                    $"manual chapter changes stop {name} narration even while paused");
+            }
+        }
+        finally
+        {
+            if (readerBook is not null) await CloseReaderAsync();
+            preferences["voiceURI"] = voiceId;
+            store.Settings["pageMode"] = mode;
+            await voiceLibrary.SaveAsync(savedVoices);
+        }
     }
 
     private async Task TestVoicePickerAsync(HttpVoice sample, Action<bool, string> check)
@@ -1312,13 +1528,14 @@ public sealed partial class MainWindow
                     await wire.WriteAsync("HTTP/1.1 307 Temporary Redirect\r\nLocation: /tts.wav\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
                     continue;
                 }
-                if (path == "/tts.wav?text=" + Uri.EscapeDataString("朗读 & 试听😀") ||
+                var pauseFixture = path.StartsWith("/reader-tts.wav?text=");
+                if (pauseFixture || path == "/tts.wav?text=" + Uri.EscapeDataString("朗读 & 试听😀") ||
                     path.StartsWith("/dynamic-tts.wav?text=" + Uri.EscapeDataString("网页正常加载的章节正文")))
                 {
                     using var wave = new MemoryStream();
                     using (var writer = new BinaryWriter(wave, Encoding.ASCII, leaveOpen: true))
                     {
-                        const int frames = 3200;
+                        int frames = pauseFixture ? 48000 : 3200;
                         writer.Write("RIFF"u8); writer.Write(36 + frames * 2); writer.Write("WAVEfmt "u8); writer.Write(16);
                         writer.Write((short)1); writer.Write((short)1); writer.Write(16000); writer.Write(32000); writer.Write((short)2); writer.Write((short)16);
                         writer.Write("data"u8); writer.Write(frames * 2); writer.Write(new byte[frames * 2]);

@@ -4,7 +4,8 @@ param(
     [switch] $SkipBuild,
     [ValidateSet('Debug','Release')]
     [string] $Configuration = 'Debug',
-    [string] $Executable
+    [string] $Executable,
+    [string] $ArtifactRoot
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -16,7 +17,8 @@ if (-not $Executable) {
     $Executable = Join-Path $projectRoot "bin\x64\$Configuration\net10.0-windows10.0.19041.0\win-x64\Legado.UI3.exe"
 }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
-$scratch = Join-Path $projectRoot ('test-artifacts\smoke-' + [Guid]::NewGuid().ToString('N'))
+if (-not $ArtifactRoot) { $ArtifactRoot = Join-Path $projectRoot 'test-artifacts' }
+$scratch = Join-Path $ArtifactRoot ('smoke-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $scratch -Force | Out-Null
 New-Item -ItemType File -Path (Join-Path $scratch '.smoke-test') | Out-Null
 
