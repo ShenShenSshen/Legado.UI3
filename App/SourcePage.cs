@@ -15,10 +15,17 @@ public sealed partial class MainWindow
     private Button? deleteSelected;
     private Grid? sourceHeader;
     private StackPanel? selectionBar;
+    private ToggleButton[] sourceViews = [];
+    private Button? retestSources;
+    private Action? updateSourceDetails;
     private const string AllQuality = "全部质量";
     private string sourceQuery = "", sourceGroup = "全部分组", sourceStatus = "全部状态", sourceQuality = AllQuality;
     private bool sourceSelecting;
+    private bool refreshingSources;
+    private SourceView sourceView;
+    private string sourceSelectedId = "";
     private CancellationTokenSource? detectCancellation;
+    private enum SourceView { All, Failed, Untested }
 
     private UIElement SourcesPage()
     {
@@ -50,8 +57,8 @@ public sealed partial class MainWindow
         var groups = new[] { "全部分组" }.Concat(store.Sources.Objects().Select(s => s.S("group", "未分组")).Distinct().Order()).ToArray();
         var group = Ui.Combo(groups, Math.Max(0, Array.IndexOf(groups, sourceGroup)), 120);
         sourceGroup = (string)group.SelectedItem;
-        string[] sourceStates = ["全部状态", "已启用", "已停用", "上次失败"];
-        string[] qualityLevels = [AllQuality, "优质", "可用", "较差", "失效", "未检测"];
+        string[] sourceStates = ["全部状态", "已启用", "已停用"];
+        string[] qualityLevels = [AllQuality, "优质", "可用", "较差", "失效"];
         var status = Ui.Combo(sourceStates, Array.IndexOf(sourceStates, sourceStatus));
         var quality = Ui.Combo(qualityLevels, Array.IndexOf(qualityLevels, sourceQuality), 126);
         var filter = Ui.Columns("*,Auto,Auto,Auto", query, group, status, quality);
@@ -69,6 +76,25 @@ public sealed partial class MainWindow
         group.SelectionChanged += (_, _) => { sourceGroup = (string)group.SelectedItem; RefreshSources(); };
         status.SelectionChanged += (_, _) => { sourceStatus = (string)status.SelectedItem; RefreshSources(); };
         quality.SelectionChanged += (_, _) => { sourceQuality = (string)quality.SelectedItem; RefreshSources(); };
+        sourceViews = new[] { "全部", "失败", "未检测" }.Select((label, index) =>
+        {
+            var view = new ToggleButton { Content = label };
+            AutomationProperties.SetName(view, label + "书源");
+            view.Checked += (_, _) =>
+            {
+                if (refreshingSources) return;
+                sourceView = (SourceView)index;
+                RefreshSources();
+            };
+            view.Unchecked += (_, _) =>
+            {
+                if (!refreshingSources && sourceView == (SourceView)index) view.IsChecked = true;
+            };
+            return view;
+        }).ToArray();
+        retestSources = new Button { Content = "重测失败", VerticalAlignment = VerticalAlignment.Center };
+        retestSources.Click += (_, _) => _ = RunAsync(RetestFailedSourcesAsync);
+        var shortcuts = Ui.AdaptiveCommands([.. sourceViews, retestSources]);
         selectedCount = Ui.Text("已选 0 项");
         var selectionActions = new MenuFlyout();
         AddMenuAction(selectionActions, "启用所选", () => { SetSelectedSourcesEnabled(true); return Task.CompletedTask; });
@@ -79,7 +105,7 @@ public sealed partial class MainWindow
         selectionBar.Visibility = Visibility.Collapsed;
         sourceList = new ListView
         {
-            SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true,
+            SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             ItemTemplate = Ui.Template("""
             <Grid Padding="8,7" ColumnSpacing="16" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
@@ -91,8 +117,7 @@ public sealed partial class MainWindow
             </Grid>
             """)
         };
-        sourceList.ItemClick += (_, e) => { if (!sourceSelecting && e.ClickedItem is SourceRow row) _ = RunAsync(() => EditSourceAsync(row.Data)); };
-        sourceList.SelectionChanged += (_, _) => UpdateSourceSelectionCount();
+        AutomationProperties.SetName(sourceList, "书源列表");
         sourceHeader = Ui.Columns("*,90,64,70", Ui.Text("名称 / 网址", 13, true), Ui.Text("分组", 13, true), Ui.Text("检测结果", 13, true), Ui.Text("启用", 13, true));
         sourceHeader.ColumnSpacing = 16;
         sourceHeader.Margin = new Thickness(20, 0, 22, 3);
@@ -103,24 +128,105 @@ public sealed partial class MainWindow
         var body = new Grid();
         body.Children.Add(sourceList);
         body.Children.Add(empty);
-        RefreshSources();
         var labels = Ui.Stack(Ui.AdaptiveCommands(selectionBar), sourceCount, sourceHeader);
         labels.Spacing = 8;
-        return PageLayout(PageHeader("书源", actions), filter, labels, body);
+        var catalogue = Ui.Rows("Auto,Auto,Auto,*", filter, shortcuts, labels, body);
+        catalogue.RowSpacing = 10;
+        var split = SourceSplit(sourceList, catalogue);
+        RefreshSources();
+        return PageLayout(PageHeader("书源", actions), split);
     }
 
-    private List<JsonObject> FilteredSources() => store.Sources.Objects().Where(s =>
+    private Grid SourceSplit(ListView list, Grid catalogue)
+    {
+        var details = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var close = new Button { Content = "关闭" };
+        AutomationProperties.SetName(close, "关闭检测详情");
+        var header = Ui.Columns("*,Auto", Ui.Text("检测详情", 16, true), close);
+        var detail = Ui.Panel(Ui.Rows("Auto,*", header, Ui.Scroll(details)));
+        AutomationProperties.SetName(detail, "书源检测详情");
+        detail.Padding = new(16);
+        var cardBackground = detail.Background;
+        var split = Ui.Columns("*,Auto", catalogue, detail);
+        split.ColumnSpacing = 0;
+        bool showNarrow = false;
+        JsonObject? rendered = null;
+        void Arrange()
+        {
+            var wide = split.ActualWidth >= 845;
+            var active = !sourceSelecting ? (list.SelectedItem as SourceRow)?.Data : null;
+            Grid.SetColumn(detail, wide ? 1 : 0);
+            Grid.SetColumnSpan(detail, wide ? 1 : 2);
+            detail.Width = wide ? Math.Clamp(split.ActualWidth * .35, 295, 370) : double.NaN;
+            detail.Height = wide ? double.NaN : Math.Max(90, Math.Min(490, split.ActualHeight - 8));
+            detail.Margin = wide ? new Thickness(14, 0, 0, 0) : new Thickness(0);
+            detail.VerticalAlignment = wide ? VerticalAlignment.Stretch : VerticalAlignment.Bottom;
+            detail.Background = wide ? cardBackground : Ui.Brush("SolidBackgroundFillColorBaseBrush");
+            detail.Visibility = wide || showNarrow && active is not null ? Visibility.Visible : Visibility.Collapsed;
+            close.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
+            if (ReferenceEquals(rendered, active) && details.Content is not null) return;
+            rendered = active;
+            details.Content = active is not null ? SourceDetails(active) :
+                Ui.Text(sourceSelecting ? "退出批量选择后可查看检测详情" : "选择书源查看检测详情", 14, true);
+        }
+        void OpenDetail(SourceRow row)
+        {
+            sourceSelectedId = row.Id;
+            showNarrow = true;
+            Arrange();
+        }
+        updateSourceDetails = () => { details.Content = null; Arrange(); };
+        list.ItemClick += (_, e) =>
+        {
+            if (sourceSelecting || e.ClickedItem is not SourceRow row) return;
+            list.SelectedItem = row;
+            OpenDetail(row);
+        };
+        list.SelectionChanged += (_, _) =>
+        {
+            if (refreshingSources) return;
+            UpdateSourceSelectionCount();
+            if (!sourceSelecting && list.SelectedItem is SourceRow row) OpenDetail(row);
+        };
+        close.Click += (_, _) => { showNarrow = false; Arrange(); list.Focus(FocusState.Programmatic); };
+        split.SizeChanged += (_, _) => Arrange();
+        return split;
+    }
+
+    private IEnumerable<JsonObject> SourcesMatchingFilters() => store.Sources.Objects().Where(s =>
         (sourceQuery == "" || (s.S("name") + " " + s.S("url") + " " + s.S("group")).Contains(sourceQuery, StringComparison.OrdinalIgnoreCase)) &&
         (sourceGroup == "全部分组" || s.S("group", "未分组") == sourceGroup) &&
-        (sourceStatus switch { "已启用" => s.B("enabled", true), "已停用" => !s.B("enabled", true), "上次失败" => s.S("lastError") != "" || s.S("quality") == "dead", _ => true }) &&
-        (sourceQuality == AllQuality || Ui.Quality(s) == sourceQuality)).ToList();
+        (sourceStatus switch { "已启用" => s.B("enabled", true), "已停用" => !s.B("enabled", true), _ => true }) &&
+        (sourceQuality == AllQuality || Ui.Quality(s) == sourceQuality));
+
+    private static bool MatchesSourceView(JsonObject source, SourceView view) => view switch
+    {
+        SourceView.Failed => SourceRow.DetectionFailed(source),
+        SourceView.Untested => SourceRow.NeedsDetection(source),
+        _ => true
+    };
 
     private void RefreshSources()
     {
         if (sourceList is null) return;
-        if (sourceList.SelectionMode == ListViewSelectionMode.Multiple) sourceList.SelectedItems.Clear();
-        var filtered = FilteredSources();
-        sourceList.ItemsSource = filtered.Select(s => new SourceRow(s, SaveSoon)).ToList();
+        var candidates = SourcesMatchingFilters().ToList();
+        var failed = candidates.Count(SourceRow.DetectionFailed);
+        var counts = new[] { $"全部 {candidates.Count}", $"失败 {failed}", $"未检测 {candidates.Count(SourceRow.NeedsDetection)}" };
+        if (retestSources is not null) retestSources.IsEnabled = failed > 0 && detectCancellation is null;
+        var filtered = candidates.Where(source => MatchesSourceView(source, sourceView)).Select(s => new SourceRow(s, SaveSoon)).ToList();
+        refreshingSources = true;
+        try
+        {
+            for (int i = 0; i < sourceViews.Length; i++)
+            {
+                sourceViews[i].Content = counts[i];
+                sourceViews[i].IsChecked = i == (int)sourceView;
+            }
+            if (sourceSelecting) sourceList.SelectedItems.Clear();
+            sourceList.ItemsSource = filtered;
+            if (!sourceSelecting) sourceList.SelectedItem = filtered.FirstOrDefault(row => row.Id == sourceSelectedId) ?? filtered.FirstOrDefault();
+        }
+        finally { refreshingSources = false; }
         if (sourceCount is not null) sourceCount.Text = $"{filtered.Count} / {store.Sources.Count} 个书源";
         if (sourceEmpty is not null)
         {
@@ -129,6 +235,7 @@ public sealed partial class MainWindow
         }
         if (sourceHeader is not null) sourceHeader.Visibility = filtered.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateSourceSelectionCount();
+        updateSourceDetails?.Invoke();
     }
     private TextBlock? sourceEmpty;
     private void UpdateSourceSelectionCount()
@@ -140,12 +247,22 @@ public sealed partial class MainWindow
     }
     private void ToggleSourceSelection()
     {
-        if (sourceSelecting) sourceList!.SelectedItems.Clear();
-        sourceSelecting = !sourceSelecting;
-        sourceList!.SelectionMode = sourceSelecting ? ListViewSelectionMode.Multiple : ListViewSelectionMode.None;
-        sourceList.IsItemClickEnabled = !sourceSelecting;
+        refreshingSources = true;
+        try
+        {
+            if (sourceSelecting) sourceList!.SelectedItems.Clear();
+            sourceSelecting = !sourceSelecting;
+            sourceList!.SelectionMode = sourceSelecting ? ListViewSelectionMode.Multiple : ListViewSelectionMode.Single;
+            sourceList.IsItemClickEnabled = !sourceSelecting;
+            if (sourceSelecting) sourceList.SelectedItems.Clear();
+            else
+                sourceList.SelectedItem = sourceList.Items.OfType<SourceRow>().FirstOrDefault(row => row.Id == sourceSelectedId) ??
+                    sourceList.Items.OfType<SourceRow>().FirstOrDefault();
+        }
+        finally { refreshingSources = false; }
         selectionBar!.Visibility = sourceSelecting ? Visibility.Visible : Visibility.Collapsed;
         UpdateSourceSelectionCount();
+        updateSourceDetails?.Invoke();
     }
     private async Task DeleteSelectedSourcesAsync()
     {
@@ -216,6 +333,61 @@ public sealed partial class MainWindow
         var path = await SaveFileAsync("bookSource", ".json");
         if (path is not null) { await File.WriteAllTextAsync(path, J.Array(store.Sources.Objects().Select(SourceImport.ToLegado)).ToJsonString(J.Pretty)); ShowNotice("书源已导出"); }
     }
+
+    private FrameworkElement SourceDetails(JsonObject source)
+    {
+        var name = Ui.Text(source.S("name"), 22);
+        name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        var url = Ui.Text(source.S("url"), 12, true);
+        url.MaxLines = 2;
+        url.TextTrimming = TextTrimming.CharacterEllipsis;
+        var identity = Ui.Stack(name, url);
+        identity.Spacing = 5;
+        var run = ActionButton("检测此源", () => DetectBatchAsync([source]));
+        run.IsEnabled = detectCancellation is null;
+        var card = Ui.Stack(identity, SourceDetectionDetails(source),
+            Ui.AdaptiveCommands(run, ActionButton("编辑书源", () => EditSourceAsync(source))));
+        card.Spacing = 16;
+        return card;
+    }
+
+    private static StackPanel SourceDetectionDetails(JsonObject source)
+    {
+        var report = source["detection"] as JsonObject;
+        var content = Ui.Stack();
+        content.Spacing = 12;
+        var timestamp = source.D("qAt");
+        if (timestamp is > 0 and <= 253402300799999)
+        {
+            var date = DateTimeOffset.FromUnixTimeMilliseconds((long)timestamp).ToLocalTime();
+            var duration = report.D("ms") is > 0 and var ms ? $"  ·  {ms / 1000:0.0} 秒" : "";
+            content.Children.Add(Ui.Text($"上次检测 {date:yyyy-MM-dd HH:mm}{duration}", 12, true));
+        }
+        if (report.S("keyword") is { Length: > 0 } keyword) content.Children.Add(Ui.Text($"检测词  {keyword}", 13, true));
+        if (report?["stages"] is not JsonObject)
+        {
+            var summary = source.S("lastError");
+            if (summary == "") summary = source.S("qNote");
+            if (summary.Length > 0) content.Children.Add(Ui.Text(summary, 13));
+            if (report is null)
+                content.Children.Add(Ui.Text(SourceRow.NeedsDetection(source) ? "尚未检测" : "重新检测可查看各阶段结果", 13, true));
+        }
+        foreach (var (key, label) in new[] { ("search", "搜索"), ("toc", "目录"), ("content", "正文") })
+        {
+            var stage = SourceRow.DetectionStage(source, key);
+            var name = stage.S("state") switch { "passed" => "通过", "failed" => "失败", "noResult" => "无结果", _ => "未检测" };
+            var status = Ui.Text(name, 14);
+            status.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            var note = stage.S("note");
+            var explanation = note.Length > 0 ? Ui.Stack(status, Ui.Text(note, 13, true)) : Ui.Stack(status);
+            explanation.Spacing = 3;
+            var heading = Ui.Text(label, 14);
+            heading.VerticalAlignment = VerticalAlignment.Top;
+            content.Children.Add(Ui.Columns("48,*", heading, explanation));
+        }
+        return content;
+    }
+
     private async Task EditSourceAsync(JsonObject? source)
     {
         var original = source;
@@ -228,7 +400,7 @@ public sealed partial class MainWindow
         var details = new Pivot { Width = DialogWidth(540), Height = 380 };
         details.Items.Add(new PivotItem { Header = "基本", Content = Ui.Stack(name, url, group, showExplore) });
         details.Items.Add(new PivotItem { Header = "规则", Content = Ui.Scroll(json) });
-        details.Items.Add(new PivotItem { Header = "检测", Content = Ui.Text(source.S("qNote", source.S("lastError", "尚未检测"))) });
+        details.Items.Add(new PivotItem { Header = "检测", Content = Ui.Scroll(SourceDetectionDetails(source)) });
         var result = await DialogAsync(original is null ? "新建书源" : source.S("name"), details, "保存", original is null ? null : "删除");
         if (result == ContentDialogResult.Secondary && original is not null) { await DeleteSourcesAsync([original.S("id")]); return; }
         if (result != ContentDialogResult.Primary) return;
@@ -244,50 +416,91 @@ public sealed partial class MainWindow
         await store.SaveAsync(); RefreshSources();
     }
 
-    private async Task DetectSourcesAsync()
+    private Task DetectSourcesAsync()
     {
-        if (detectCancellation is not null) { detectCancellation.Cancel(); return; }
+        if (detectCancellation is not null) { detectCancellation.Cancel(); return Task.CompletedTask; }
+        var targets = sourceSelecting ? sourceList!.SelectedItems.OfType<SourceRow>().Select(row => row.Data) :
+            SourcesMatchingFilters().Where(source => MatchesSourceView(source, sourceView));
+        return DetectBatchAsync(targets.ToArray());
+    }
+
+    private Task RetestFailedSourcesAsync() =>
+        DetectBatchAsync(SourcesMatchingFilters().Where(SourceRow.DetectionFailed).ToArray(), retest: true);
+
+    private async Task DetectBatchAsync(JsonObject[] targets, bool retest = false)
+    {
+        if (detectCancellation is not null) return;
         await initialization;
-        var targets = sourceSelecting ? sourceList!.SelectedItems.OfType<SourceRow>().Select(s => s.Data).ToList() : FilteredSources();
-        if (targets.Count == 0) { ShowNotice("没有可检测的书源"); return; }
-        var key = new TextBox { Header = "搜索关键词", Text = "我的", Width = 400 };
+        if (targets.Length == 0) { ShowNotice(retest ? "当前筛选没有检测失败的书源" : "没有可检测的书源"); return; }
+        var key = new TextBox { Header = "搜索关键词", Text = (targets[0]["detection"] as JsonObject).S("keyword", "我的"), Width = DialogWidth(400) };
         var deep = new CheckBox { Content = "检查目录与正文", IsChecked = true };
-        if (await DialogAsync($"检测 {targets.Count} 个书源", Ui.Stack(key, deep), "开始检测") != ContentDialogResult.Primary) return;
+        var title = retest ? $"重测 {targets.Length} 个失败书源" : $"检测 {targets.Length} 个书源";
+        if (await DialogAsync(title, retest ? key : Ui.Stack(key, deep), retest ? "开始重测" : "开始检测") != ContentDialogResult.Primary ||
+            detectCancellation is not null) return;
+        var keyword = key.Text.Trim();
+        if (keyword.Length == 0) keyword = "我的";
+        var checkChapters = retest || deep.IsChecked == true;
         using var cancellation = new CancellationTokenSource(); detectCancellation = cancellation;
-        notice.ActionButton = Button("停止检测", cancellation.Cancel);
+        if (retestSources is not null) retestSources.IsEnabled = false;
+        updateSourceDetails?.Invoke();
+        var stop = Button("停止检测", cancellation.Cancel);
+        notice.ActionButton = stop;
         int done = 0, cursor = 0;
         try
         {
             async Task Worker()
             {
-                while (cursor < targets.Count && !cancellation.IsCancellationRequested)
+                while (cursor < targets.Length && !cancellation.IsCancellationRequested)
                 {
                     var source = targets[cursor++];
+                    if (!store.Sources.Contains(source)) continue;
                     try
                     {
-                        await DetectOneAsync(source, key.Text, deep.IsChecked == true, cancellation.Token);
+                        await DetectOneAsync(source, keyword, checkChapters, cancellation.Token);
                     }
-                    catch (OperationCanceledException) { return; }
-                    catch (Exception e) { if (store.Sources.Contains(source)) source["lastError"] = e.Message; }
-                    done++; ShowNotice($"检测 {done} / {targets.Count}：{source.S("name")}"); await store.SaveAsync();
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+                    catch (Exception e) when (e is IOException or TimeoutException or HttpRequestException)
+                    {
+                        if (store.Sources.Contains(source))
+                        {
+                            source["qAt"] = J.Now;
+                            source["lastError"] = e.Message;
+                            source["detection"] = new JsonObject { ["keyword"] = keyword };
+                        }
+                    }
+                    ShowNotice($"检测 {++done} / {targets.Length} · {source.S("name")}");
+                    if (currentPage == "sources" && (sourceList?.SelectedItem as SourceRow)?.Data == source) updateSourceDetails?.Invoke();
                 }
             }
-            await Task.WhenAll(Enumerable.Range(0, Math.Min(3, targets.Count)).Select(_ => Worker()));
-            ShowNotice(cancellation.IsCancellationRequested ? $"已停止，完成 {done} 个" : $"检测完成：{done} 个书源");
+            await Task.WhenAll(Enumerable.Range(0, Math.Min(3, targets.Length)).Select(_ => Worker()));
+            ShowNotice(cancellation.IsCancellationRequested ? $"已停止，完成 {done} 个" : $"检测完成，共 {done} 个书源");
         }
-        finally { detectCancellation = null; notice.ActionButton = null; if (currentPage == "sources") RefreshSources(); }
+        finally
+        {
+            detectCancellation = null;
+            if (ReferenceEquals(notice.ActionButton, stop)) notice.ActionButton = null;
+            if (currentPage == "sources") RefreshSources();
+            if (done > 0) await store.SaveAsync();
+        }
     }
     private async Task DetectOneAsync(JsonObject source, string keyword, bool deep, CancellationToken token = default)
     {
         await initialization;
         var result = await engine.RunAsync("detect", new() { ["source"] = source.DeepClone(), ["key"] = keyword, ["deep"] = deep }, token);
-        var current = store.Sources.Objects().FirstOrDefault(s => s.S("id") == source.S("id"));
-        if (current is null || result is not JsonObject detection) return;
-        current["quality"] = detection.S("quality");
-        current["qNote"] = detection.S("note");
-        current["qAt"] = J.Now;
-        current["qScore"] = detection.D("score");
-        current["lastError"] = detection.S("quality") == "dead" ? detection.S("note") : "";
+        token.ThrowIfCancellationRequested();
+        if (!store.Sources.Contains(source)) return;
+        if (result is not JsonObject detection) throw new IOException("检测引擎未返回结果");
+        source["quality"] = detection.S("quality");
+        source["qNote"] = detection.S("note");
+        source["qAt"] = J.Now;
+        source["qScore"] = detection.D("score");
+        source["lastError"] = detection.S("quality") == "dead" ? detection.S("note") : "";
+        source["detection"] = new JsonObject
+        {
+            ["keyword"] = keyword,
+            ["ms"] = detection.I("ms"),
+            ["stages"] = detection["stages"]?.DeepClone()
+        };
     }
     private async Task ReclassifySourcesAsync(bool restore)
     {

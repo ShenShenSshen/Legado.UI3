@@ -113,9 +113,24 @@ public sealed class SourceRow : INotifyPropertyChanged
     public string Name => Data.S("name");
     public string Url => Data.S("url");
     public string Group => Data.S("group", "未分组");
-    public string Quality => Ui.Quality(Data);
+    public string Quality => DetectionFailed(Data) ? "失败" : DetectionStage(Data, "search").S("state") == "noResult"
+        ? "无结果" : Ui.Quality(Data);
     public string Note => Data.S("qNote", Data.S("lastError"));
     public bool Enabled { get => Data.B("enabled", true); set { Data["enabled"] = value; PropertyChanged?.Invoke(this, new(nameof(Enabled))); save(); } }
     public SourceRow(JsonObject data, Action save) { Data = data; this.save = save; }
+    internal static JsonObject? DetectionStage(JsonObject source, string stage) =>
+        ((source["detection"] as JsonObject)?["stages"] as JsonObject)?[stage] as JsonObject;
+    internal static bool DetectionFailed(JsonObject source)
+    {
+        if (source.S("lastError") != "" || source.S("quality") == "dead") return true;
+        if (source["detection"] is JsonObject detection)
+            return detection["stages"] is JsonObject stages && stages.Any(stage => stage.Value.S("state") == "failed");
+        var note = source.S("qNote");
+        return note.StartsWith("站点可达，但搜索失败", StringComparison.Ordinal) ||
+            note.EndsWith(" / 正文 0 字", StringComparison.Ordinal) ||
+            note is "没有搜索地址" or "搜索页解析不到列表（规则可能不适配）" or "目录为空（规则可能不适配）";
+    }
+    internal static bool NeedsDetection(JsonObject source) =>
+        source["detection"] is not JsonObject && source.D("qAt") <= 0 && Ui.Quality(source) == "未检测" && !DetectionFailed(source);
     public event PropertyChangedEventHandler? PropertyChanged;
 }

@@ -62,6 +62,7 @@ public sealed partial class MainWindow
 
             SelectPage("sources");
             ToggleSourceSelection();
+            Check(sourceList!.SelectedItems.Count == 0, "entering bulk mode does not select the source displayed in details");
             sourceList!.SelectAll();
             Check(sourceList.SelectedItems.Count == 2, "native multi-selection selects filtered sources");
             sourceQuery = "样例 A";
@@ -211,6 +212,7 @@ public sealed partial class MainWindow
                 Check(scriptResult.Objects().Any(), "book source JavaScript keeps its synchronous HTTP helpers");
                 await DetectOneAsync(source, "纸上旅程", deep: false);
                 Check(source.S("quality") == "ok", "detection writes a usable source result");
+                await TestSourceDiagnosticsAsync(source, Check);
                 var book = await BuildOnlineBookAsync(result.Objects().First());
                 Check(book.I("total") >= 3, "source engine obtains the online table of contents");
                 await TestSearchDetailsAsync(result.Objects().First(), Check);
@@ -981,6 +983,111 @@ public sealed partial class MainWindow
         ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
     }
 
+    private async Task TestSourceDiagnosticsAsync(JsonObject sample, Action<bool, string> check)
+    {
+        const string keyword = "纸上旅程";
+        var size = AppWindow.Size;
+        JsonObject Fixture(string name, string path)
+        {
+            var source = sample.Copy();
+            source["id"] = J.Id("test-source");
+            source["name"] = "诊断样例 " + name;
+            source["searchUrl"] = path + "?q={{key}}";
+            foreach (var key in new[] { "detection", "qAt", "qScore", "qNote", "quality", "lastError" }) source.Remove(key);
+            store.Sources.Add(source);
+            return source;
+        }
+        var searchBroken = Fixture("搜索失败", "/diagnostic-search-error");
+        var tocBroken = Fixture("目录失败", "/diagnostic-toc-search");
+        var contentBroken = Fixture("正文失败", "/diagnostic-content-search");
+        var noHits = Fixture("无结果", "/diagnostic-no-results");
+        var pending = Fixture("待检测", "/search");
+        var healthy = Fixture("通过", "/search");
+        var outside = Fixture("范围外", "/diagnostic-search-error");
+        outside["name"] = "其他组失败";
+        string Stage(JsonObject source, string stage) => SourceRow.DetectionStage(source, stage).S("state");
+        try
+        {
+            foreach (var source in new[] { searchBroken, tocBroken, contentBroken, noHits, healthy, outside })
+                await DetectOneAsync(source, keyword, deep: true);
+            check(Stage(searchBroken, "search") == "failed" && Stage(searchBroken, "toc") == "skipped" &&
+                Stage(tocBroken, "search") == "passed" && Stage(tocBroken, "toc") == "failed" &&
+                Stage(contentBroken, "toc") == "passed" && Stage(contentBroken, "content") == "failed",
+                "source diagnostics distinguish search, directory and chapter-content failures");
+            check(Stage(noHits, "search") == "noResult" && !SourceRow.DetectionFailed(noHits) && !SourceRow.NeedsDetection(noHits) &&
+                Stage(healthy, "content") == "passed",
+                "a search with zero matches is separate from failures and untested sources");
+            await store.SaveAsync();
+            var persisted = new AppStore(store.Root).Sources.Objects().Single(source => source.S("id") == contentBroken.S("id"));
+            check(Stage(persisted, "content") == "failed" && persisted.D("qAt") > 0 &&
+                persisted["detection"].S("keyword") == keyword, "source diagnostics survive reopening the data store");
+
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1320, 850));
+            SelectPage("sources");
+            var view = (FrameworkElement)page.Content;
+            T Named<T>(string name) where T : FrameworkElement => VisualChildren<T>(view).Single(control =>
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(control) == name);
+            var filter = Named<TextBox>("搜索书源名称、网址或分组");
+            await WaitForAsync(() => Task.FromResult(filter.IsLoaded && filter.ActualWidth > 0));
+            filter.Text = "诊断样例";
+            await WaitForAsync(() => Task.FromResult(sourceQuery == "诊断样例" && sourceList!.Items.Count == 6));
+            async Task ShowFilterAsync(string label, SourceView expected)
+            {
+                Microsoft.UI.Xaml.Controls.Primitives.ToggleButton? button = null;
+                await WaitForAsync(() => Task.FromResult((button = VisualChildren<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(view)
+                    .FirstOrDefault(control => control.IsLoaded && control.ActualWidth > 0 &&
+                        Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(control) == label)) is not null));
+                var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(button!);
+                ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Toggle)).Toggle();
+                await WaitForAsync(() => Task.FromResult(sourceView == expected));
+            }
+            await ShowFilterAsync("未检测书源", SourceView.Untested);
+            check(sourceList!.Items.Count == 1 && (sourceList.Items[0] as SourceRow)?.Id == pending.S("id"),
+                "the untested shortcut shows only sources that have never been checked");
+            await ShowFilterAsync("失败书源", SourceView.Failed);
+            check(sourceList.Items.Count == 3, "the failed shortcut respects the active filters and excludes zero matches");
+            var selected = sourceList.Items.OfType<SourceRow>().Single(row => row.Id == contentBroken.S("id"));
+            sourceList.SelectedItem = selected;
+            var panel = Named<Border>("书源检测详情");
+            await WaitForAsync(() => Task.FromResult(Grid.GetColumn(panel) == 1 &&
+                VisualChildren<TextBlock>(panel).Any(text => text.Text == "正文页需要站点验证")));
+            check(true, "the wide list selection displays the failed stage in the right pane");
+
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(680, 640));
+            var close = Named<Button>("关闭检测详情");
+            await WaitForAsync(() => Task.FromResult(Grid.GetColumn(panel) == 0 && close.ActualWidth > 0 && close.Visibility == Visibility.Visible));
+            InvokeSearchShelfButton(close);
+            await WaitForAsync(() => Task.FromResult(panel.Visibility == Visibility.Collapsed));
+            check(ReferenceEquals(sourceList.SelectedItem, selected) && sourceList.Items.Count == 3,
+                "closing the narrow details sheet preserves the filter and selected source");
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1320, 850));
+            var unchanged = new[] { noHits, pending, healthy, outside }.Select(source => source["detection"]?.DeepClone()).ToArray();
+            var failureTimes = new[] { searchBroken, tocBroken, contentBroken }.Select(source => source.D("qAt")).ToArray();
+            searchBroken["searchUrl"] = "/search?q={{key}}";
+            InvokeSearchShelfButton(VisualChildren<Button>(view).Single(button => button.Content is "重测失败"));
+            ContentDialog? dialog = null;
+            await WaitForAsync(() => Task.FromResult((dialog = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                .Where(popup => popup.Child is not null).SelectMany(popup => VisualChildren<ContentDialog>(popup.Child))
+                .FirstOrDefault(item => item.Title is "重测 3 个失败书源")) is not null));
+            await WaitForAsync(() => Task.FromResult(VisualChildren<Button>(dialog!).Any(button => button.Content is "开始重测" && button.IsEnabled)));
+            InvokeSearchShelfButton(VisualChildren<Button>(dialog!).Single(button => button.Content is "开始重测"));
+            await WaitForAsync(() => Task.FromResult(notice.Message == "检测完成，共 3 个书源" && sourceList.Items.Count == 2));
+            check(new[] { searchBroken, tocBroken, contentBroken }.Select(source => source.D("qAt")).Zip(failureTimes).All(pair => pair.First > pair.Second) &&
+                Stage(searchBroken, "content") == "passed" &&
+                new[] { noHits, pending, healthy, outside }.Select(source => source["detection"]).Zip(unchanged)
+                    .All(pair => JsonNode.DeepEquals(pair.First, pair.Second)), "batch retesting updates only the filtered failures and removes recovered sources from the failed view");
+        }
+        finally
+        {
+            foreach (var source in new[] { searchBroken, tocBroken, contentBroken, noHits, pending, healthy, outside }) store.Sources.Remove(source);
+            sourceQuery = "";
+            sourceView = SourceView.All;
+            AppWindow.Resize(size);
+            SelectPage("shelf");
+            await store.SaveAsync();
+        }
+    }
+
     private async Task TestSearchDetailsAsync(JsonObject hit, Action<bool, string> check)
     {
         var size = AppWindow.Size;
@@ -1523,6 +1630,11 @@ public sealed partial class MainWindow
                 var line = await request.ReadLineAsync(token) ?? "";
                 while (await request.ReadLineAsync(token) is { Length: > 0 }) { }
                 var path = line.Split(' ').ElementAtOrDefault(1) ?? "/";
+                if (path.StartsWith("/diagnostic-search-error?"))
+                {
+                    await wire.WriteAsync("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
+                    continue;
+                }
                 if (path.StartsWith("/tts-redirect?"))
                 {
                     await wire.WriteAsync("HTTP/1.1 307 Temporary Redirect\r\nLocation: /tts.wav\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
@@ -1567,6 +1679,13 @@ public sealed partial class MainWindow
                     path.StartsWith("/rank?") ? "<div class='rank'><a href='/book'>" + (path.Contains("other=1") ? "另一榜单" : path.Contains("page=2") ? "第二页首位" : "点击首位") +
                     "</a><img src='/cover.jpg'></div><div class='rank'><a href='/book-two'>" + (path.Contains("page=2") ? "第二页次位" : "点击次位") + "</a></div>" +
                     (path.Contains("page=1") ? "<div class='rank'><a href='/book-three'>点击第三位</a></div><div class='rank'><a href='/book-four'>点击第四位</a></div>" : "") :
+                    path.StartsWith("/diagnostic-no-results?") ? "<p>没有匹配书籍</p>" :
+                    path.StartsWith("/diagnostic-toc-search?") ? "<div class='result'><a href='/diagnostic-empty-toc'>纸上旅程</a></div>" :
+                    path.StartsWith("/diagnostic-content-search?") ? "<div class='result'><a href='/diagnostic-content-book'>纸上旅程</a></div>" :
+                    path == "/diagnostic-empty-toc" ? "<h1>纸上旅程</h1>" :
+                    path == "/diagnostic-content-book" ? "<h1>纸上旅程</h1><div id='list'>" +
+                        string.Concat(Enumerable.Range(1, 5).Select(i => $"<a href='/diagnostic-blocked/{i}'>第{i}章 山路</a>")) + "</div>" :
+                    path.StartsWith("/diagnostic-blocked/") ? "<title>安全验证</title><p>请完成人机验证</p>" :
                     path.StartsWith("/search") ? "<div class='result'><a href='/book'>纸上旅程</a></div>" :
                     path.StartsWith("/chapter") ? "<article><p>" + string.Concat(Enumerable.Repeat("样例章节正文按原来的顺序显示。", 80)) + "</p></article>" :
                     "<h1>纸上旅程</h1><div id='list'><a href='/chapter/1'>第一章 山路</a><a href='/chapter/2'>第二章 灯火</a>" +

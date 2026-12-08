@@ -1,7 +1,7 @@
 /**
  * 书源自动检测：批量探活 + 采样抓目录/正文，把书源分成
  *   优质 great / 有效 ok / 较差 poor / 无用 dead
- * 结果写回 source.quality / qScore / qNote / qAt，供书源页筛选、分组和「换源」优先使用。
+ * 分阶段记录搜索、目录和正文的结果。质量评分仍供书源筛选和换源使用。
  *
  * 判定口径（改过两次，都是为了少误杀）：
  *   1. 先分清「站点打不开」和「站点能开但规则不对」——只有前者才是无用；
@@ -24,10 +24,9 @@
   /* 把原始错误信息压成一句人话 */
   function brief(msg) {
     const m = String(msg || '');
-    if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(m)) return '域名解析失败（站点已关停）';
-    if (/域名无法解析|无法解析/.test(m)) return '域名解析失败（站点已关停）';
-    if (/404/.test(m)) return '404 地址失效';
-    if (/403/.test(m)) return '403 被拒绝（反爬）';
+    if (/ENOTFOUND|EAI_AGAIN|getaddrinfo|域名无法解析|无法解析/i.test(m)) return '域名解析失败';
+    if (/404|410/.test(m)) return '站点返回 404 或 410，检查地址和规则';
+    if (/401|403/.test(m)) return '站点拒绝访问，可能需要登录或验证';
     if (/429/.test(m)) return '429 请求过快';
     if (/明文 HTTP|cleartext/i.test(m)) return '明文 HTTP 被系统拦截';
     if (/网络不可用|ENETUNREACH/i.test(m)) return '网络不可用';
@@ -36,7 +35,7 @@
     if (/证书|CERT|SSL|trust anchor/i.test(m)) return '证书异常';
     if (/ECONNREFUSED|连接被拒绝/i.test(m)) return '连接被拒绝';
     if (/ECONNRESET|连接被重置|socket/i.test(m)) return '连接被重置';
-    return m.slice(0, 40);
+    return m.trim().slice(0, 160) || '请求失败';
   }
 
   /* 一眼能断定「这个站没了」的错误：同域可以直接跳过 */
@@ -97,28 +96,37 @@
    * 单个书源检测
    * @param src 书源对象
    * @param o   { fetch, keyword, deep, timeout, probeUrl, hostDown, siteCache }
-   * @returns   { id, quality, score, note, ms, search, chapters, chars }
+   * @returns   { id, quality, score, note, ms, search, chapters, chars, stages }
    */
   async function one(src, o) {
     const t0 = Date.now();
     const out = {
       id: src.id, name: src.name, quality: 'dead', score: 0, note: '',
-      ms: 0, search: 0, chapters: 0, chars: 0, deep: false, reach: null
+      ms: 0, search: 0, chapters: 0, chars: 0, deep: false, reach: null, stages: {}
+    };
+    const record = (key, state, note) => { out.stages[key] = { state, note }; };
+    const finish = () => {
+      out.ms = Date.now() - t0;
+      const skipped = !o.deep ? '本次只检查搜索' : '没有可检查的搜索结果';
+      out.stages.toc ??= { state: 'skipped', note: skipped };
+      out.stages.content ??= { state: 'skipped', note: out.stages.toc.state === 'failed' ? '目录未通过' : skipped };
+      if (out.ms > 12000 && out.quality === 'great') out.quality = 'ok';
+      return out;
     };
     const net = u => o.fetch(Object.assign({ timeout: o.timeout }, u));
     const host = hostOf(src);
 
-    if (!src.searchUrl && !o.probeUrl) {
+    if (!src.searchUrl) {
       out.note = '没有搜索地址';
       out.quality = 'poor';
-      out.ms = Date.now() - t0;
-      return out;
+      record('search', 'failed', out.note);
+      if (!o.probeUrl) return finish();
     }
     /* 同域已经确认站点没了：不再花 8 秒等超时 */
     if (host && o.hostDown && o.hostDown.has(host)) {
       out.note = '同一站点无法访问';
-      out.ms = Date.now() - t0;
-      return out;
+      record('search', 'failed', out.note);
+      return finish();
     }
 
     /* ---- 阶段 A：搜索探活（抖动错误重试一次） ---- */
@@ -128,8 +136,13 @@
     if (src.searchUrl) {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          hits = await race(Engine.search(net, src, kw), o.timeout + 1500);
-          aErr = '';
+          let blocked = false;
+          hits = await race(Engine.search(async options => {
+            const response = await net(options);
+            blocked ||= !!(response?.ok && Engine.pageBlocked(response.text));
+            return response;
+          }, src, kw), o.timeout + 1500);
+          aErr = !hits.length && blocked ? '搜索页需要站点验证' : '';
           break;
         } catch (e) {
           aErr = brief(e.message || e);
@@ -140,6 +153,10 @@
       }
       out.search = hits.length;
       out.loose = hits.length > 0 && hits.every(h => h.loose);
+      if (aErr) record('search', 'failed', aErr);
+      else if (out.loose) record('search', 'failed', '列表规则未命中，搜索结果来自页面推测');
+      else if (out.search) record('search', 'passed', `找到 ${out.search} 条结果`);
+      else record('search', 'noResult', '关键词没有匹配书籍，可换一本已知书名重试');
       if (aErr && HOST_DOWN_RE.test(aErr) && host && o.hostDown) o.hostDown.add(host);
     }
 
@@ -149,8 +166,7 @@
       if (out.reach === false) {
         out.quality = 'dead';
         out.note = aErr || '站点无法访问';
-        out.ms = Date.now() - t0;
-        return out;
+        return finish();
       }
     }
 
@@ -173,15 +189,25 @@
           out.chapters = (toc.chapters || []).length;
           out.note = '';
           if (out.chapters) {
+            record('toc', 'passed', `识别到 ${out.chapters} 章`);
             const mid = Math.min(Math.floor(out.chapters / 2), out.chapters - 1);
             try {
               const c = await race(Engine.getContent(net, s2, toc.chapters[mid].url), o.timeout + 2000);
-              out.chars = (c.paras || []).join('').replace(/\s/g, '').length;
-            } catch (e) { out.chars = 0; }
+              const paragraphs = c.paras || [];
+              const images = paragraphs.filter(p => typeof p === 'string' && p.startsWith('@img:')).length;
+              out.chars = paragraphs.filter(p => typeof p === 'string' && !p.startsWith('@img:')).join('').replace(/\s/g, '').length;
+              if (c.blocked) record('content', 'failed', '正文页需要站点验证');
+              else if (c.browserRequired) record('content', 'failed', '正文需在浏览器中加载，本次检测未取到');
+              else if (images > 0) record('content', 'passed', `样章获取到 ${images} 张图片`);
+              else if (out.chars > 0) record('content', 'passed', `样章获取到 ${out.chars} 个字符`);
+              else record('content', 'failed', '没有获取到样章正文');
+            } catch (e) { record('content', 'failed', brief(e.message || e)); }
             break;
           }
+          record('toc', 'failed', '没有识别到目录章节');
         } catch (e) {
           if (!out.chapters) out.note = brief(e.message || e);
+          record('toc', 'failed', out.note);
         }
       }
     }
@@ -200,7 +226,7 @@
         out.note = aErr;
         out.score = 0;
       }
-      return out;
+      return finish();
     }
 
     if (out.deep) {
@@ -229,8 +255,7 @@
         out.note = out.note || aErr || '搜索无结果';
       }
     }
-    if (out.ms > 12000 && out.quality === 'great') out.quality = 'ok';
-    return out;
+    return finish();
   }
 
   /**
