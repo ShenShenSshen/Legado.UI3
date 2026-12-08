@@ -353,7 +353,7 @@ public sealed partial class MainWindow
         read.HorizontalContentAlignment = HorizontalAlignment.Center;
         var content = Ui.Stack(cover, names, reading, read);
         content.Padding = new(2, 5, 4, 12);
-        if (row.Data.S("kind") == "online")
+        if (CanRefreshShelfToc(row.Data))
         {
             var latest = Ui.Text(ShelfUpdateText(row.Data), 13, true);
             AutomationProperties.SetLiveSetting(latest, AutomationLiveSetting.Polite);
@@ -382,6 +382,9 @@ public sealed partial class MainWindow
         item.Click += (_, _) => _ = RunAsync(action);
         menu.Items.Add(item);
     }
+
+    private static bool CanRefreshShelfToc(JsonObject book) => book.S("kind") == "online" ||
+        (book.S("kind") is "web" or "comic") && (book["webRule"] as JsonObject)?["toc"] is JsonObject;
 
     private static string ShelfUpdateText(JsonObject book)
     {
@@ -455,7 +458,7 @@ public sealed partial class MainWindow
             group.Items.Add(item);
         }
         menu.Items.Add(group);
-        if (book.S("kind") == "online")
+        if (CanRefreshShelfToc(book))
         {
             AddMenuAction(menu, "更新目录", async () =>
             {
@@ -463,8 +466,8 @@ public sealed partial class MainWindow
                 Navigate("shelf");
                 ShowNotice(ShelfUpdateText(book));
             });
-            AddMenuAction(menu, "换源", () => SwitchSourceAsync(book));
         }
+        if (book.S("kind") == "online") AddMenuAction(menu, "换源", () => SwitchSourceAsync(book));
         AddMenuAction(menu, "移出书架", async () =>
         {
             if (!await ConfirmAsync("移出书架", $"移出《{book.S("name")}》？", "移出")) return;

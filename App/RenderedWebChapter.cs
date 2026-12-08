@@ -58,49 +58,111 @@ public sealed partial class MainWindow
             var view = await PrepareWebPageAsync(forReading: true);
             CheckSession();
             var core = view.CoreWebView2;
-            var completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            ulong? navigationId = null;
-            void Started(CoreWebView2 _, CoreWebView2NavigationStartingEventArgs args)
+            if (webChapterScript is null)
             {
-                if (navigationId is null && SameWebChapter(args.Uri, url)) navigationId = args.NavigationId;
+                var assets = Path.Combine(AppContext.BaseDirectory, "Assets");
+                var cleaner = await File.ReadAllTextAsync(Path.Combine(assets, "web-text.js"), token);
+                var extractor = await File.ReadAllTextAsync(Path.Combine(assets, "web-chapter.js"), token);
+                webChapterScript = "(selector => {\n" + cleaner + "\nreturn " + extractor + "(selector);\n})";
             }
-            void Completed(CoreWebView2 _, CoreWebView2NavigationCompletedEventArgs args)
-            {
-                if (args.NavigationId == navigationId) completed.TrySetResult(args.IsSuccess);
-            }
-            core.NavigationStarting += Started;
-            core.NavigationCompleted += Completed;
-            try
-            {
-                core.Navigate(url.AbsoluteUri);
-                if (!await completed.Task.WaitAsync(TimeSpan.FromSeconds(15), token)) throw new IOException("原网页未能加载");
-            }
-            catch (TimeoutException) { throw new IOException("原网页加载超时"); }
-            finally
-            {
-                core.NavigationStarting -= Started;
-                core.NavigationCompleted -= Completed;
-            }
-
-            webChapterScript ??= await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "web-chapter.js"));
             var script = webChapterScript + "(" + JsonValue.Create(selector)!.ToJsonString() + ")";
-            for (var attempt = 0; attempt < 24; attempt++)
+            var first = await ReadPageAsync(url);
+            var seen = new HashSet<string>(StringComparer.Ordinal) { url.GetLeftPart(UriPartial.Query) };
+            var paragraphs = (JsonArray)first["paras"]!;
+            var bodies = new HashSet<string>(StringComparer.Ordinal) { paragraphs.ToJsonString() };
+            var latest = first;
+            for (int page = 0; page < 12 && Uri.TryCreate(latest.S("nextPage"), UriKind.Absolute, out var next); page++)
             {
                 CheckSession();
-                if (!SameWebChapter(core.Source, url)) break;
-                var raw = await view.ExecuteScriptAsync(script).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
-                CheckSession();
-                if (!SameWebChapter(core.Source, url)) break;
-                if (JsonNode.Parse(raw) is JsonObject result)
-                {
-                    if (result.B("blocked")) throw new IOException("网页需要登录、订阅或验证");
-                    if (result["paras"] is JsonArray { Count: > 0 }) return result;
-                }
-                await Task.Delay(250, token);
+                if (next.Scheme != url.Scheme || next.Authority != url.Authority || next.UserInfo.Length > 0 ||
+                    !seen.Add(next.GetLeftPart(UriPartial.Query))) break;
+                var following = await ReadPageAsync(next);
+                var title = following.S("title");
+                if (title.Length > 0 && first.S("title") is { Length: > 0 } initialTitle && title != initialTitle) break;
+                var more = (JsonArray)following["paras"]!;
+                if (!bodies.Add(more.ToJsonString())) break;
+                foreach (var paragraph in more) paragraphs.Add(paragraph?.DeepClone());
+                first["next"] ??= following["next"]?.DeepClone();
+                latest = following;
             }
-            throw new IOException("原网页暂未显示可读正文");
+            first.Remove("nextPage");
+            return first;
+
+            async Task<JsonObject> ReadPageAsync(Uri target)
+            {
+                var loaded = await NavigateReadingPageAsync(core, target, token);
+                for (var attempt = 0; attempt < 24; attempt++)
+                {
+                    CheckSession();
+                    if (!SameWebChapter(core.Source, loaded)) break;
+                    var raw = await view.ExecuteScriptAsync(script).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    CheckSession();
+                    if (!SameWebChapter(core.Source, loaded)) break;
+                    if (JsonNode.Parse(raw) is JsonObject result)
+                    {
+                        if (result.B("blocked")) throw new IOException("网页需要登录、订阅或验证");
+                        if (result["paras"] is JsonArray { Count: > 0 }) return result;
+                    }
+                    await Task.Delay(250, token);
+                }
+                throw new IOException("原网页暂未显示可读正文");
+            }
         }
         finally { webChapterNavigation.Release(); }
+    }
+
+    private async Task<(Uri Url, JsonObject Data)> InspectCatalogInBrowserAsync(Uri url, CancellationToken token)
+    {
+        await webChapterNavigation.WaitAsync(token);
+        try
+        {
+            if (closing) throw new OperationCanceledException();
+            var view = await PrepareWebPageAsync(forReading: true);
+            await NavigateReadingPageAsync(view.CoreWebView2, url, token);
+            return await InspectWebDocumentAsync(view, token);
+        }
+        finally { webChapterNavigation.Release(); }
+    }
+
+    private static async Task<Uri> NavigateReadingPageAsync(CoreWebView2 core, Uri url, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var completed = new TaskCompletionSource<CoreWebView2NavigationCompletedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ulong? navigationId = null;
+        var expected = url;
+        void Started(CoreWebView2 _, CoreWebView2NavigationStartingEventArgs args)
+        {
+            if (navigationId is null && SameWebChapter(args.Uri, url)) navigationId = args.NavigationId;
+            if (args.IsRedirected && args.NavigationId == navigationId && Uri.TryCreate(args.Uri, UriKind.Absolute, out var redirected) &&
+                redirected.Scheme is "http" or "https" && redirected.UserInfo.Length == 0 &&
+                string.Equals(redirected.Host, url.Host, StringComparison.OrdinalIgnoreCase))
+                expected = redirected;
+        }
+        void Completed(CoreWebView2 _, CoreWebView2NavigationCompletedEventArgs args)
+        {
+            if (args.NavigationId == navigationId) completed.TrySetResult(args);
+        }
+        core.NavigationStarting += Started;
+        core.NavigationCompleted += Completed;
+        try
+        {
+            core.Navigate(url.AbsoluteUri);
+            var result = await completed.Task.WaitAsync(TimeSpan.FromSeconds(15), token);
+            if (!result.IsSuccess)
+            {
+                var status = result.WebErrorStatus.ToString();
+                throw new IOException(status.Contains("Certificate", StringComparison.Ordinal)
+                    ? "浏览器无法验证原网页的 HTTPS 证书" : $"浏览器未能加载原网页（{status}）");
+            }
+            if (!SameWebChapter(core.Source, expected)) throw new IOException("原网页跳转到了其他页面");
+            return expected;
+        }
+        catch (TimeoutException) { throw new IOException("原网页加载超时"); }
+        finally
+        {
+            core.NavigationStarting -= Started;
+            core.NavigationCompleted -= Completed;
+        }
     }
 
     private static bool SameWebChapter(string address, Uri chapter) =>
@@ -111,8 +173,10 @@ public sealed partial class MainWindow
     private int UpdateRenderedChapter(JsonObject book, JsonObject chapter, int index, Uri url, JsonObject rendered)
     {
         chapter["browserRendered"] = true;
-        if (rendered.S("title") is { Length: > 0 } title) chapter["title"] = title;
         var chapters = (JsonArray)book["chapters"]!;
+        if (rendered.S("title") is { Length: > 0 } title &&
+            !chapters.Objects().Any(item => !ReferenceEquals(item, chapter) && SameWebChapter(item.S("url"), url)))
+            chapter["title"] = title;
         var previous = Adjacent("previous", "上一章");
         if (index == 0 && previous is not null)
         {

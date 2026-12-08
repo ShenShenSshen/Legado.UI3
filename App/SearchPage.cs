@@ -274,7 +274,8 @@ public sealed partial class MainWindow
                 var contents = book["chapters"].Objects().Select(chapter => chapter.S("title")).ToArray();
                 chapters.ItemsSource = contents;
                 chapters.SelectedIndex = contents.Length == 0 ? -1 : 0;
-                message.Text = contents.Length == 0 ? "暂时无法获取目录" : "目录";
+                message.Text = contents.Length == 0 ? "暂时无法获取目录" :
+                    book.B("webTocPartial") ? $"已识别 {contents.Length} 章，部分目录页未能加载" : "目录";
                 trial.IsEnabled = contents.Length > 0;
                 add.IsEnabled = true;
             }
@@ -391,6 +392,7 @@ public sealed partial class MainWindow
         var chapters = new ListView { ItemsSource = contents, SelectionMode = ListViewSelectionMode.Single, SelectedIndex = contents.Length > 0 ? 0 : -1, Height = 220 };
         var details = Ui.Stack(Ui.Text(book.S("author", "佚名") + "  ·  " + book.S("sourceName"), 14, true));
         if (book.S("intro") is { Length: > 0 } intro) details.Children.Add(Ui.Text(intro.Length > 420 ? intro[..420] + "…" : intro, 13));
+        if (book.B("webTocPartial")) details.Children.Add(Ui.Text($"已识别 {contents.Length} 章，部分目录页未能加载", 13, true));
         details.Children.Add(contents.Length > 0 ? chapters : Ui.Text("暂时无法获取目录", 14, true));
         details.MaxWidth = 520;
         var action = await DialogAsync(book.S("name"), Ui.Scroll(details), "加入书架", contents.Length > 0 ? "试读" : null);
@@ -447,12 +449,20 @@ public sealed partial class MainWindow
         return origin.Length > 0 ? store.Sources.Objects().FirstOrDefault(s => s.S("url").TrimEnd('/').Equals(origin, StringComparison.OrdinalIgnoreCase) && s.S("name") == name) : null;
     }
 
-    private async Task<JsonArray> FetchTocAsync(JsonObject book, CancellationToken cancellation = default)
+    private async Task<JsonArray> FetchTocAsync(JsonObject book, CancellationToken cancellation = default, bool useBrowser = false)
     {
         var url = Network.WebUri(book.S("bookUrl"));
         JsonArray chapters;
         if (book.S("kind") is "web" or "comic")
         {
+            if (useBrowser)
+            {
+                var address = Uri.TryCreate(book.S("tocUrl"), UriKind.Absolute, out var known) &&
+                    known.Scheme is "http" or "https" && known.UserInfo.Length == 0 && known.Host == url.Host ? known : url;
+                var (loaded, inspected) = await InspectCatalogInBrowserAsync(address, cancellation);
+                if (inspected.B("serp")) throw new IOException("请使用具体的书籍页面链接");
+                return ApplyWebRules(book, inspected, url, loaded.AbsoluteUri);
+            }
             var page = await engine.RunAsync("sniff", new() { ["url"] = url.AbsoluteUri }, cancellation);
             if (page.B("serp")) throw new IOException("请使用具体的书籍页面链接");
             var data = page?["d"] as JsonObject ?? throw new IOException("该页面无法读取");
@@ -502,6 +512,7 @@ public sealed partial class MainWindow
         };
         IdentityDetails(book, info, replaceName: true);
         book["tocUrl"] = detectedUrl;
+        book["webTocPartial"] = toc.B("partial");
         book["chapters"] = chapters;
         book["total"] = chapters.Count;
         book["updatedAt"] = J.Now;
@@ -530,10 +541,22 @@ public sealed partial class MainWindow
         var oldChapters = book["chapters"] as JsonArray;
         var oldTotal = book.I("total");
         var copy = book.Copy();
-        var chapters = await FetchTocAsync(copy);
+        var chapters = await FetchTocAsync(copy, useBrowser: true);
         if (chapters.Count == 0) throw new IOException("没有获取到目录");
+        var web = book.S("kind") is "web" or "comic";
+        if (shelfCheck && web && (copy.B("webTocPartial") || oldChapters?.Count > chapters.Count))
+            throw new IOException("网页目录未完整加载，原目录已保留");
         var progress = store.Progress[book.S("id")];
-        var match = progress is null ? 0 : await ChapterMatchAsync(chapters, progress.S("title"), progress.I("ci"), oldTotal);
+        var savedChapter = web && progress is not null ? oldChapters?.Objects().ElementAtOrDefault(progress.I("ci")) : null;
+        var match = -1;
+        if (savedChapter.S("url") is { Length: > 0 } savedUrl)
+        {
+            var entries = chapters.Objects().ToArray();
+            match = Array.FindIndex(entries, chapter => chapter.S("url") == savedUrl && chapter.S("title") == savedChapter.S("title"));
+            if (match < 0) match = Array.FindIndex(entries, chapter => chapter.S("url") == savedUrl);
+        }
+        if (match < 0)
+            match = progress is null ? 0 : await ChapterMatchAsync(chapters, progress.S("title"), progress.I("ci"), oldTotal);
         if (shelfCheck)
         {
             if (closing || !store.Books.Contains(book) || !ReferenceEquals(oldChapters, book["chapters"]) ||

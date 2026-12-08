@@ -211,6 +211,7 @@ public sealed partial class MainWindow
         if (webBook && (chapter.B("browserRendered") || webSelector.Contains(".readChapterPrimaryBlock", StringComparison.Ordinal)))
             throw new ChapterNeedsBrowserException();
         var identity = book.S("id") + "\n" + book.S("sourceId") + "\n" + chapter.S("url");
+        if (webBook) identity += "\nweb-text-v2";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
         var path = Path.Combine(store.Root, "cache", key + ".json");
         if (File.Exists(path))
@@ -258,7 +259,8 @@ public sealed partial class MainWindow
     private async Task<(JsonArray Text, int Index)> LoadChapterForDisplayAsync(JsonObject book, int index, JsonObject chapter, int session)
     {
         try { return (await LoadChapterAsync(book, index, chapter, localChapters), index); }
-        catch (ChapterNeedsBrowserException)
+        catch (Exception error) when (error is ChapterNeedsBrowserException ||
+            (book.S("kind") is "web" or "comic") && (error is IOException or TimeoutException))
         {
             if (session != readerSession) throw new OperationCanceledException();
             var url = Network.WebUri(chapter.S("url"));

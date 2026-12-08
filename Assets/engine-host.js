@@ -70,6 +70,7 @@
         case 'inspectWeb':
           if (Engine.pageBlocked(p.html)) throw new Error('当前页面需要站点验证');
           value = Engine.detectPage(p.html, p.url);
+          if (value.toc) value.toc = await Engine.extendWebCatalog(network, p.html, p.url, value.toc);
           break;
         case 'matchChapter': {
           const clean = s => String(s || '').replace(/[\s\p{P}]/gu, '').toLowerCase();

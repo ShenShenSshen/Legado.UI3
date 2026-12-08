@@ -902,7 +902,7 @@
   function htmlToParas(html) {
     const d = document.createElement('div');
     d.innerHTML = String(html || '')
-      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<br\b[^>]*>/gi, '\n')
       .replace(/<\/(p|div|h[1-6]|li|tr|blockquote|section)>/gi, '\n')
       .replace(/<(script|style)[\s\S]*?<\/\1>/gi, '');
     return (d.textContent || '')
@@ -1590,15 +1590,16 @@
    *     番外/感言这类尾巴集中放到最后
    *   - 序号不可靠（大半章没有「第N章」）时保持站点原序，绝不乱动
    */
-  function normalizeToc(rows) {
+  function normalizeToc(rows, uniqueTitles = true) {
     let list = rows.slice();
     const seenU = new Set(), seenT = new Set();
     list = list.filter(c => {
       const u = String(c.url || '');
       const t = String(c.title || '').replace(/[\u3000\s]/g, '');
-      if (u && seenU.has(u)) return false;
-      if (t && seenT.has(t)) return false;
-      if (u) seenU.add(u);
+      const entry = uniqueTitles ? u : u + '\n' + t;
+      if (u && seenU.has(entry)) return false;
+      if (uniqueTitles && t && seenT.has(t)) return false;
+      if (u) seenU.add(entry);
       if (t) seenT.add(t);
       return true;
     });
@@ -1881,6 +1882,30 @@
     return { paras: best ? best.p : [], from: best && best.from };
   }
 
+  function webParagraphs(node) {
+    for (let parent = node; parent; parent = parent.parentElement) if (WebText.ignore(parent)) return [];
+    const content = node.cloneNode(true);
+    for (const element of content.querySelectorAll('*')) if (WebText.ignore(element)) element.remove();
+    return WebText.clean(htmlToParas(content.innerHTML));
+  }
+
+  function extractWebParas(root, selector) {
+    if (selector) {
+      for (const node of selectNodes(root, selector)) {
+        if (node === root.body || node === root.documentElement) continue;
+        const paras = webParagraphs(node);
+        if (paras.length) return paras;
+      }
+    }
+    const detected = autoContent(root, true);
+    if (detected) return detected.paras;
+    for (const node of root.querySelectorAll(CONTENT_SELECTORS.join(','))) {
+      const paras = webParagraphs(node);
+      if (paras.length && paras.join('').length >= 24) return paras;
+    }
+    return [];
+  }
+
   /** 一章拆成 (1/3)(2/3)(3/3) 的站：按「下一页」规则或页标自己翻 */
   function nextPageGuess(root, url) {
     const t = ((root.body && root.body.textContent) || '').replace(/\s+/g, '');
@@ -1893,36 +1918,41 @@
   }
 
   function chapterKey(d) {
-    const m = String((d && d.title) || '').match(/第\s*[0-9零一二三四五六七八九十百千两]+\s*[章节回]/);
+    const title = (d?.querySelector('h1')?.textContent || '') + ' ' + (d?.title || '');
+    const m = title.match(/第\s*[0-9零一二三四五六七八九十百千两]+\s*[章节回]/);
     return m ? m[0].replace(/\s+/g, '') : '';
   }
 
   /** 正文分页合并：不翻页的话，一章只读到三分之一 */
   async function followContentPages(fetchFn, src, root, url, baseParas) {
     const rule = src.ruleContent.nextContentUrl;
+    const web = src.id === '__web';
     let paras = baseParas.slice();
     let curRoot = root, curUrl = url;
-    const seen = new Set([contentScore(paras)]);
-    for (let i = 0; i < 6; i++) {
+    const seen = new Set([baseParas.join('\n')]);
+    const seenUrls = new Set([url]);
+    for (let i = 0; i < (web ? 12 : 6); i++) {
       let next = '';
       if (rule) next = first(rule, { doc: curRoot, root: curRoot, html: '', baseUrl: curUrl, json: {}, src });
+      if (!next && web) next = WebText.nextPage(curRoot, curUrl);
       if (!next) next = nextPageGuess(curRoot, curUrl);
       if (!next) break;
-      const nu = absUrl(curUrl, next);
-      if (!nu || nu === curUrl) break;
+      const nu = web ? WebText.pageUrl(next, curUrl) : absUrl(curUrl, next);
+      if (!nu || seenUrls.has(nu)) break;
+      seenUrls.add(nu);
       let page;
       try { page = await fetchDoc(fetchFn, nu, src); } catch (e) { break; }
+      if (web && (!WebText.pageUrl(page.url || nu, url) || pageBlocked(page.html))) break;
       const r2 = doc(page.html);
       /* 有的书源把 nextContentUrl 指到「下一章」：章节号变了就别拼，否则一章里混进下一章 */
       const k1 = chapterKey(curRoot), k2 = chapterKey(r2);
       if (k1 && k2 && k1 !== k2) break;
-      const got = extractParas(r2, page.url || nu, src);
-      if (!got.paras.length) break;
-      /* 有的站「下一页」翻出去还是同一页（或者直接翻到下一章），用质量指纹挡一下 */
-      const fp = contentScore(got.paras);
+      const more = web ? extractWebParas(r2, src.ruleContent.content) : extractParas(r2, page.url || nu, src, page.html).paras;
+      if (!more.length) break;
+      const fp = more.join('\n');
       if (seen.has(fp)) break;
       seen.add(fp);
-      paras = paras.concat(got.paras);
+      paras = paras.concat(more);
       curRoot = r2; curUrl = page.url || nu;
     }
     return paras;
@@ -1970,13 +2000,14 @@
     if (pageBlocked(html, root.title)) {
       return { paras: [], blocked: true, title: (root.title || '').trim(), from: 'blocked' };
     }
-    if (src.id === '__web' && (root.querySelector('#showReading .readChapterPrimaryBlock') ||
+    const web = src.id === '__web';
+    if (web && (root.querySelector('#showReading .readChapterPrimaryBlock') ||
       Array.from(root.querySelectorAll('[role="status"]')).some(node =>
         /^(?:正文|章节内容)(?:正在)?加载中[。.…]*$/.test(node.textContent.trim())))) {
       return { paras: [], browserRequired: true };
     }
     const rule = src.ruleContent.content;
-    const got = extractParas(root, url, src, html);
+    const got = web ? { paras: extractWebParas(root, rule), from: 'web' } : extractParas(root, url, src, html);
     let paras = got.paras;
 
     /* ---------- 漫画章 ----------
@@ -1996,7 +2027,9 @@
     }
 
     /* 一章拆成 (1/3)(2/3)(3/3) 的站：把后面几页拼回来 */
+    if (web && !paras.length) return { paras: [], browserRequired: true };
     paras = await followContentPages(fetchFn, src, root, url, paras);
+    if (web) return { paras, title: (root.title || '').trim(), from: got.from };
 
     /* 规则什么都没取到（源改版 / 网页书的规则是上一章嗅出来的）时，
        先让「正文识别」自己找一遍，再退回整页文本 —— 直接拿 body 会把导航条当正文。
@@ -2070,7 +2103,7 @@
 
   /* ---------- 任意网页自动识别（网页搜书 / 加书架用） ---------- */
   const NAV_WORDS = /^(首页|书架|书库|排行|分类|登录|注册|退出|上一页|下一页|上一章|下一章|目录|返回|下载|客户端|APP|app|评论|加入书签|投票|推荐|搜索|更多|全部|最新章节|关于我们|联系方式|隐私政策|免责声明|广告服务|帮助中心|意见反馈|版权声明)$/;
-  const CHAP_RE = /^(第[0-9０-９零一二三四五六七八九十百千万两]+\s*[章节回卷话集篇部幕]|序章|序言|序[、.\s]|楔子|引子|尾声|终章|后记|番外|正文\s*第)/;
+  const CHAP_RE = /^(第\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\s*[章节回卷话集篇部幕]|序章|序言|序[、.\s]|楔子|引子|尾声|终章|后记|番外|正文\s*第)/;
   const NUM_RE = /^\d{1,4}\s*[.、,．]?\s*\S/;
 
   function isChapterTitle(t) {
@@ -2123,7 +2156,7 @@
   }
 
   /** 生成尽量稳定的 CSS 选择器 */
-  function cssPath(el, maxDepth) {
+  function cssPath(el, maxDepth, distinctSiblings = false) {
     const parts = [];
     let cur = el, depth = 0;
     while (cur && cur.nodeType === 1 && depth < (maxDepth || 6)) {
@@ -2135,15 +2168,22 @@
       let s = tag;
       const cls = [...(cur.classList || [])].filter(c => /^[A-Za-z_][\w-]*$/.test(c)).slice(0, 2);
       if (cls.length) s += '.' + cls.join('.');
-      else if (cur.parentElement) {
+      if (cur.parentElement) {
         const same = [...cur.parentElement.children].filter(x => x.tagName === cur.tagName);
-        if (same.length > 1) s += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
+        if (same.length > 1 && (!cls.length || distinctSiblings && same.filter(x => x.matches(s)).length > 1))
+          s += ':nth-of-type(' + (same.indexOf(cur) + 1) + ')';
       }
       parts.unshift(s);
       cur = cur.parentElement;
       depth++;
     }
     return parts.join(' ');
+  }
+
+  function explicitCatalog(root) {
+    return [...root.querySelectorAll('h2,h3,h4')]
+      .find(heading => /^(?:《[^》]+》\s*)?(?:正文|目录|章节目录|全部章节)$/.test(heading.textContent.trim()) &&
+        heading.nextElementSibling?.querySelector('a[href]'))?.nextElementSibling;
   }
 
   /** 找目录：返回 { rule, chapters } */
@@ -2175,15 +2215,18 @@
     }
     /* 得分最高的容器不一定可信（粉丝榜条目也全是链接），挨个验证到第一个信的过的 */
     cands.sort((a, b) => b.s - a.s);
-    let best = null;
-    for (const c of cands.slice(0, 8)) {
+    const explicit = explicitCatalog(root);
+    const listed = explicit ? anchors.filter(a => explicit.contains(a)) : [];
+    let best = listed.length >= 4 && tocListTrusted(listed, baseUrl)
+      ? { el: explicit, list: listed, ratio: listed.length / explicit.querySelectorAll('a[href]').length } : null;
+    for (const c of best ? [] : cands.slice(0, 8)) {
       if (!tocListTrusted(c.list, baseUrl)) continue;
       best = c; break;
     }
     if (!best) return null;
 
     const parents = [...new Set(best.list.map(a => a.parentElement))];
-    const csel = cssPath(best.el);
+    const csel = cssPath(best.el, 8, true);
     let listSel, nameRule;
     if (parents.length === 1 && parents[0] === best.el) {
       listSel = csel + ' > a';
@@ -2205,8 +2248,9 @@
     for (const a of best.list) {
       const title = (a.textContent || '').replace(/\s+/g, ' ').trim();
       const url = absUrl(baseUrl, a.getAttribute('href'));
-      if (!url || seen.has(url)) continue;
-      seen.add(url);
+      const entry = url + '\n' + title;
+      if (!url || seen.has(entry)) continue;
+      seen.add(entry);
       chapters.push({ title: title.slice(0, 80), url });
     }
     if (chapters.length < 3) return null;
@@ -2214,30 +2258,124 @@
     return {
       /* 网页嗅探出来的目录同样是「站点顺序」：把倒序的最新章块归位，
          否则网页书也会出现「点第1章跳到第666章」 */
-      chapters: normalizeToc(chapters),
+      chapters: normalizeToc(chapters, false),
       rule: { chapterList: listSel, chapterName: nameRule, chapterUrl: 'a@href' },
       score: best.ratio
     };
   }
 
+  function catalogPageLinks(root, baseUrl) {
+    const pager = '.pagination,.pager,.pages,.page-nav,.pagebar,[data-pagination],[aria-label*="分页"],[aria-label*="pagination" i]';
+    const links = [];
+    for (const node of root.querySelectorAll('a[href],link[rel][href]')) {
+      const label = (node.getAttribute('aria-label') || node.textContent || '').replace(/[\s›»→←<>]+/g, '');
+      const direction = /^(?:上一页|下一页|上页|下页|上一頁|下一頁|前一页|后一页|上页目录|下页目录)$/i.test(label);
+      const numbered = /^(?:第)?\d{1,4}(?:页|頁)?$/.test(label);
+      const rel = /^(?:prev|next)$/.test(node.getAttribute('rel') || '');
+      if (direction || node.closest(pager) && (numbered || rel || /^(?:prev(?:ious)?|next)$/i.test(label)) ||
+          node.tagName === 'LINK' && rel)
+        links.push(node.getAttribute('href'));
+    }
+    const current = new URL(baseUrl);
+    for (const select of root.querySelectorAll('select')) {
+      const name = select.name || [...current.searchParams.keys()].find(key => /^(?:page|p|pageIndex|catalogPage)$/i.test(key)) || '';
+      const options = [...select.options].filter(option => !option.disabled &&
+        /^(?:第?\s*\d{1,4}\s*[页頁]?|\d+\s*[-–~～至]\s*\d+\s*章?)$/.test(option.textContent.trim()));
+      if (options.length < 2) continue;
+      for (const option of options) {
+        const value = option.getAttribute('value')?.trim() || '';
+        if (/^\d+$/.test(value) && /^(?:page|p|pageIndex|catalogPage)$/i.test(name)) {
+          const address = new URL(current);
+          address.searchParams.set(name, value);
+          links.push(address.href);
+        } else if (/^(?:https?:\/\/|[/?]|\.{1,2}\/)|[/.?]/i.test(value)) links.push(value);
+      }
+    }
+    return links;
+  }
+
+  /** 用第一页已识别的章节容器读取分页，最后一页即使只剩一章也可以合并。 */
+  async function extendWebCatalog(fetchFn, html, url, toc, deadline = Date.now() + 25000) {
+    if (!toc?.chapters.length) return toc;
+    const origin = new URL(url).origin;
+    const chapters = toc.chapters.slice();
+    function sameSite(value, base) {
+      try {
+        const address = new URL(value, base);
+        if (address.origin !== origin || address.username || address.password) return '';
+        address.hash = '';
+        return address.href;
+      } catch { return ''; }
+    }
+    const knownChapters = new Set(chapters.map(chapter => sameSite(chapter.url, url) || chapter.url));
+    const entryKey = (chapter, base) => (sameSite(chapter.url, base) || chapter.url) + '\n' + chapter.title.replace(/\s+/g, '');
+    const knownEntries = new Set(chapters.map(chapter => entryKey(chapter, url)));
+    const queued = new Set([sameSite(url, url)]);
+    const pages = [];
+    let partial = false;
+    function enqueue(root, address) {
+      for (const link of catalogPageLinks(root, address)) {
+        const next = sameSite(link, address);
+        if (!next || queued.has(next) || knownChapters.has(next)) continue;
+        if (pages.length >= 100) { partial = true; break; }
+        queued.add(next);
+        pages.push(next);
+      }
+    }
+    enqueue(doc(html), url);
+    for (const next of pages) {
+      const left = deadline - Date.now();
+      if (left < 800) { partial = true; break; }
+      try {
+        const result = await fetchFn({ url: next, timeout: Math.min(left, 8000), charset: 'auto', headers: { Referer: url } });
+        const address = sameSite(result.url || next, next);
+        if (!result.ok || result.status >= 400 || !address || pageBlocked(result.text)) { partial = true; continue; }
+        const root = doc(result.text);
+        const explicit = explicitCatalog(root);
+        const anchors = explicit ? [...explicit.querySelectorAll('a[href]')] :
+          selectNodes(root, toc.rule.chapterList).flatMap(node => node.matches('a[href]') ? [node] : [...node.querySelectorAll('a[href]')]);
+        const picked = anchors.flatMap(anchor => {
+          const title = (anchor.textContent || '').replace(/\s+/g, ' ').trim();
+          const target = absUrl(address, anchor.getAttribute('href'));
+          return isChapterTitle(title) && !/^\d+(?:页|頁)?$/.test(title) && looksLikeChapterUrl(target) ? [{ title, url: target }] : [];
+        });
+        const rows = picked.length ? picked : autoToc(root, address)?.chapters || [];
+        if (!rows.length) { partial = true; continue; }
+        queued.add(address);
+        for (const chapter of rows) {
+          const key = entryKey(chapter, address);
+          if (knownEntries.has(key)) continue;
+          knownEntries.add(key);
+          knownChapters.add(sameSite(chapter.url, address) || chapter.url);
+          chapters.push(chapter);
+        }
+        enqueue(root, address);
+      } catch { partial = true; }
+    }
+    return { ...toc, chapters: normalizeToc(chapters, false), partial };
+  }
+
   /** 找正文：返回 { selector, paras, chars, weak } */
-  function autoContent(root) {
+  function autoContent(root, web = false) {
     const cands = [...root.querySelectorAll('div,article,section,td,main,pre')];
     const good = [];
     let maxLen = 0;
     for (const el of cands) {
       /* 导航 / 页脚 / 侧栏里的字再多也不是正文，先排除（详情页的「最新章节」块就在侧栏里） */
       if (el.closest && el.closest('nav,header,footer,aside,form,select,ul.menu,.nav,.nav-bar,.footer')) continue;
-      const text = (el.textContent || '').replace(/\s+/g, '');
-      if (text.length < 150) continue;
+      const raw = (el.textContent || '').replace(/\s+/g, '');
+      if (raw.length < 150) continue;
       let linkLen = 0;
       for (const a of el.querySelectorAll('a')) linkLen += (a.textContent || '').replace(/\s+/g, '').length;
-      if (linkLen / text.length > 0.25) continue;
+      if (linkLen / raw.length > 0.25) continue;
+      const paras = web ? webParagraphs(el) : null;
+      const length = paras ? paras.join('').replace(/\s+/g, '').length : raw.length;
+      if (length < 150) continue;
       const blocks = el.querySelectorAll('p,br').length;
       let depth = 0;
       for (let p = el; p; p = p.parentElement) depth++;
-      good.push({ el, n: text.length, depth, ok: blocks >= 4 });
-      if (text.length > maxLen) maxLen = text.length;
+      good.push({ el, n: length, depth, ok: blocks >= 4, paras });
+      if (length > maxLen) maxLen = length;
     }
     if (!good.length) return null;
     /* 包裹层的字数和正文一样多（外面还套着导航），取「够长且最深」的那层才是正文本身。
@@ -2246,7 +2384,7 @@
     if (!pool.length) return null;
     pool.sort((a, b) => b.depth - a.depth || b.n - a.n);
     const best = pool[0].el;
-    const paras = htmlToParas(best.innerHTML);
+    const paras = pool[0].paras || htmlToParas(best.innerHTML);
     const chars = paras.join('').length;
     if (chars < 150) return null;
     /* 173 字这种「正文」其实是站点公告/简介片段：标成 weak，UI 不当成可读的书 */
@@ -2276,8 +2414,12 @@
       if (pt.author) author = pt.author;
       return true;
     };
-    const hs = [...root.querySelectorAll('h1, .bookname h1, .book-name, #info h1, .bookinfo h1, .book-name-text')];
-    for (const h of hs) if (take(h.textContent, false)) break;
+    take(meta('meta[property="og:novel:book_name"]'), false);
+    if (!name) {
+      const hs = root.querySelectorAll('h1, .bookname h1, .book-name, #info h1, .bookinfo h1, .book-name-text');
+      for (const h of hs) if (!h.matches('.logo,#logo,.site-name') && take(h.textContent, false)) break;
+    }
+    if (!author) author = cleanAuthor(meta('meta[property="og:novel:author"]'));
     if (!name) take(meta('meta[property="og:title"]'), false);
     if (!name) {
       /* 章节页的 <title> 是「第一章 惊蛰_剑来小说最新章节…」，逐段试，跳过章节名的那段 */
@@ -2415,7 +2557,7 @@
        直接跳过这两步，既快又不会把搜索页当书。 */
     const info = autoInfo(root);
     const toc = serp.length >= 3 ? null : autoToc(root, baseUrl);
-    const content = serp.length >= 3 ? null : autoContent(root);
+    const content = serp.length >= 3 ? null : autoContent(root, true);
     /* 漫画：图片成片、文字很少 —— 详情页/阅读页都能识别，交给 UI 决定怎么加书架 */
     let comic = null;
     if (serp.length < 3) {
@@ -2656,6 +2798,8 @@
     const parse = p => { try { return detectPage(p.html, p.url); } catch (e) { return null; } };
     const chapN = dd => (dd && dd.toc ? dd.toc.chapters.length : 0);
 
+    if (d.toc) d.toc = await extendWebCatalog(fetchFn, page.html, cur, d.toc, deadline);
+
     /* 漫画单页（图多字少）本来就没有目录，再去找「目录链接 / 猜站点路径」纯属浪费两个往返 */
     if (!d.toc && d.comic && (d.comic.count || 0) >= 2) {
       return { d, url: cur, trace, ms: Date.now() - t0 };
@@ -2707,7 +2851,7 @@
       page = pick.page;
       cur = pick.page.url;
       d = Object.assign({}, d, {
-        toc: pick.d.toc,
+        toc: await extendWebCatalog(fetchFn, page.html, cur, pick.d.toc, deadline),
         content: (d.content && !d.content.weak) ? d.content : (pick.d.content || d.content),
         comic: d.comic || pick.d.comic,
         info: (pick.d.info && pick.d.info.name) ? pick.d.info : d.info
@@ -2735,7 +2879,7 @@
     normalizeSource, search, getToc, getContent, exploreScript,
     htmlToParas, htmlToParasRich, imgList, comicBestNode,
     evalRule, first, splitRule, absUrl, selectNodes, applyPost,
-    detectPage, autoToc, autoContent, autoInfo, sniffLinks, cssPath, isChapterTitle,
+    detectPage, extendWebCatalog, autoToc, autoContent, autoInfo, sniffLinks, cssPath, isChapterTitle,
     jsonQuery, jsonPathAll, contentScore, cleanParas,
     /* 搜索结果清洗：单测/探针直接调用 */
     parseBookTitle, relScore, guessSearchResults, bookKeyOf,

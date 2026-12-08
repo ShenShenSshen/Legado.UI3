@@ -10,7 +10,8 @@ sealed class EngineHost(string dataRoot, bool parser = false) : IDisposable
 {
     public WebView2 View { get; } = new() { Width = 1, Height = 1, Opacity = 0, IsHitTestVisible = false };
     private readonly Network network = new();
-    private readonly Dictionary<string, (TaskCompletionSource<JsonNode?> Completion, CancellationToken Token)> jobs = [];
+    private readonly Dictionary<string, (TaskCompletionSource<JsonNode?> Completion, CancellationToken Token,
+        Func<JsonObject, CancellationToken, Task<JsonObject>>? Fetch)> jobs = [];
     private readonly TaskCompletionSource ready = new();
     private readonly string origin = parser ? "https://parser.moread.local/" : "https://engine.moread.local/";
     private string Entry => origin + (parser ? "parser.html" : "engine.html");
@@ -82,11 +83,11 @@ sealed class EngineHost(string dataRoot, bool parser = false) : IDisposable
                 using var requestBody = args.Request.Content.AsStreamForRead();
                 var input = await Network.ReadLimitedAsync(requestBody, 2 * 1024 * 1024, job.Token);
                 var options = JsonNode.Parse(input) as JsonObject ?? throw new InvalidDataException("无效的请求参数");
-                var result = await network.FetchAsync(options, job.Token);
+                var result = job.Fetch is { } fetch ? await fetch(options, job.Token) : await network.FetchAsync(options, job.Token);
                 bytes = Encoding.UTF8.GetBytes(result.ToJsonString());
                 contentType = "application/json";
             }
-            else if (args.Request.Method == "GET" && path is "/engine.html" or "/engine.js" or "/detect.js" or "/engine-host.js")
+            else if (args.Request.Method == "GET" && path is "/engine.html" or "/engine.js" or "/detect.js" or "/engine-host.js" or "/web-text.js")
             {
                 bytes = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "Assets", path[1..]));
                 contentType = path == "/engine.html" ? "text/html" : "text/javascript";
@@ -102,7 +103,8 @@ sealed class EngineHost(string dataRoot, bool parser = false) : IDisposable
             $"Content-Type: {contentType}; charset=utf-8\r\nCache-Control: no-store");
     }
 
-    public async Task<JsonNode?> RunAsync(string operation, JsonObject payload, CancellationToken cancellation = default)
+    public async Task<JsonNode?> RunAsync(string operation, JsonObject payload, CancellationToken cancellation = default,
+        Func<JsonObject, CancellationToken, Task<JsonObject>>? fetch = null)
     {
         await ready.Task.WaitAsync(cancellation);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -111,7 +113,7 @@ sealed class EngineHost(string dataRoot, bool parser = false) : IDisposable
         token.ThrowIfCancellationRequested();
         var id = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        jobs[id] = (completion, token);
+        jobs[id] = (completion, token, fetch);
         try
         {
             var job = new JsonObject { ["id"] = id, ["op"] = operation, ["payload"] = payload.DeepClone() };

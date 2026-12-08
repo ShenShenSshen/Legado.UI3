@@ -132,10 +132,8 @@ public sealed partial class MainWindow
 
     private async Task InspectVisiblePageAsync(WebView2 view)
     {
-        var url = Network.WebUri(view.Source?.AbsoluteUri ?? "");
-        var result = await view.ExecuteScriptAsync($"(() => {{ const html=document.documentElement.outerHTML; return html.length <= {VisiblePageLimit} ? html : null; }})()");
-        var html = JsonSerializer.Deserialize<string>(result) ?? throw new InvalidDataException("页面过大，无法识别");
-        var data = await engine.RunAsync("inspectWeb", new() { ["html"] = html, ["url"] = url.AbsoluteUri }) as JsonObject ?? throw new IOException("页面无法识别");
+        var (url, data) = await InspectWebDocumentAsync(view);
+        if (!ReferenceEquals(page.Content, webPageLayout)) return;
         var options = new List<(JsonObject Hit, JsonObject? Visible)>();
         if (!data.B("serp") && (data["toc"] is not null || data["content"] is not null))
         {
@@ -160,5 +158,59 @@ public sealed partial class MainWindow
         var selected = options[index];
         var book = await BuildOnlineBookAsync(selected.Hit, selected.Visible);
         await ShowBookPreviewAsync(book);
+    }
+
+    private async Task<(Uri Url, JsonObject Data)> InspectWebDocumentAsync(WebView2 view, CancellationToken token = default)
+    {
+        var url = Network.WebUri(view.Source?.AbsoluteUri ?? "");
+        var result = await view.ExecuteScriptAsync($"(() => {{ const html=document.documentElement.outerHTML; return html.length <= {VisiblePageLimit} ? html : null; }})()")
+            .AsTask().WaitAsync(token);
+        var html = JsonSerializer.Deserialize<string>(result) ?? throw new InvalidDataException("页面过大，无法识别");
+        if (!SameWebChapter(view.CoreWebView2.Source, url)) throw new IOException("网页已切换，请重新识别");
+        var data = await engine.RunAsync("inspectWeb", new() { ["html"] = html, ["url"] = url.AbsoluteUri }, token,
+            (options, cancellation) => FetchCatalogPageInBrowserAsync(view.CoreWebView2, url, options, cancellation)) as JsonObject;
+        if (!SameWebChapter(view.CoreWebView2.Source, url)) throw new IOException("网页已切换，请重新识别");
+        return (url, data ?? throw new IOException("页面无法识别"));
+    }
+
+    private static async Task<JsonObject> FetchCatalogPageInBrowserAsync(CoreWebView2 browser, Uri original, JsonObject options, CancellationToken token)
+    {
+        var target = Network.WebUri(options.S("url"));
+        var origin = original.GetLeftPart(UriPartial.Authority);
+        if (!SameWebChapter(browser.Source, original) || origin != target.GetLeftPart(UriPartial.Authority))
+            throw new IOException("目录页超出当前网站范围");
+        var timeout = Math.Clamp(options.I("timeout", 8000), 800, 8000);
+        var expression = $$"""
+            (async () => {
+                if (location.origin !== {{JsonSerializer.Serialize(origin)}}) throw Error("网页已切换");
+                const response = await fetch({{JsonSerializer.Serialize(target.AbsoluteUri)}}, {
+                    mode: 'same-origin', credentials: 'same-origin', signal: AbortSignal.timeout({{timeout}})
+                });
+                if (!response.ok) return {ok: true, status: response.status, url: response.url, text: ''};
+                const reader = response.body?.getReader();
+                const charset = /charset\s*=\s*["']?([^;"'\s]+)/i.exec(response.headers.get('Content-Type') || '')?.[1];
+                let decoder;
+                try { decoder = new TextDecoder(charset || document.characterSet); } catch { decoder = new TextDecoder(); }
+                let text = '', size = 0;
+                if (reader) {
+                    try {
+                        for (;;) {
+                            const {done, value} = await reader.read();
+                            if (done) break;
+                            size += value.byteLength;
+                            if (size > {{VisiblePageLimit}}) throw Error("目录页过大");
+                            text += decoder.decode(value, {stream: true});
+                        }
+                        text += decoder.decode();
+                    } finally { await reader.cancel(); }
+                }
+                return {ok: true, status: response.status, url: response.url, text};
+            })()
+            """;
+        var request = new JsonObject { ["expression"] = expression, ["awaitPromise"] = true, ["returnByValue"] = true };
+        var raw = await browser.CallDevToolsProtocolMethodAsync("Runtime.evaluate", request.ToJsonString()).AsTask()
+            .WaitAsync(TimeSpan.FromMilliseconds(timeout + 1000), token);
+        if (!SameWebChapter(browser.Source, original)) throw new IOException("网页已切换，请重新识别");
+        return JsonNode.Parse(raw)?["result"]?["value"] as JsonObject ?? throw new IOException("浏览器未能加载目录页");
     }
 }

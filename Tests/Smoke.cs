@@ -248,6 +248,8 @@ public sealed partial class MainWindow
                     ["url"] = baseUrl + "/book"
                 });
                 Check(inspected?["toc"]?["chapters"] is JsonArray { Count: >= 3 }, "normal web navigation and page capture can identify a book");
+                await TestWebPaginationAsync(baseUrl, Check);
+                await TestBrowserOnlyBookAsync(baseUrl, Check);
                 var webUrl = new Uri(baseUrl + "/web-chapter/68");
                 await visible.ExecuteScriptAsync("document.cookie='web_fixture=1; Path=/'");
                 visible.CoreWebView2.Navigate(webUrl.AbsoluteUri);
@@ -271,7 +273,7 @@ public sealed partial class MainWindow
                     var text = await readerWeb!.ExecuteScriptAsync("document.querySelector('#book').innerText");
                     Check(ReferenceEquals(readerBook, webBook) && readingToken.Length > 0 &&
                         text.Contains($"第{number}章 动态章节测试") && text.Contains("网页正常加载的章节正文") &&
-                        !text.Contains("需要订阅") && !text.Contains("不可见测试正文"), $"dynamic chapter {number} renders only visible text in the native reader");
+                        !text.Contains("需要订阅") && !text.Contains("不可见测试正文") && !text.Contains("字体大小面板"), $"dynamic chapter {number} renders only visible story text in the native reader");
                 }
                 await CheckDynamicChapterAsync(68);
                 Check(readerPrevious!.IsEnabled && readerNext!.IsEnabled, "dynamic chapter discovers both adjacent chapters without an imported directory");
@@ -561,6 +563,190 @@ public sealed partial class MainWindow
             await File.WriteAllLinesAsync(Path.Combine(store.Root, "smoke-result.txt"), report);
             Close();
         }
+    }
+
+    private async Task TestWebPaginationAsync(string baseUrl, Action<bool, string> check)
+    {
+        var catalog = new Uri(baseUrl + "/paged-book/catalog?page=1");
+        var view = await OpenWebPageAsync(catalog);
+        await WaitForAsync(async () => await view.ExecuteScriptAsync("!!document.querySelector('#paged-directory')") == "true");
+        var visible = await engine.RunAsync("inspectWeb", new()
+        {
+            ["url"] = catalog.AbsoluteUri,
+            ["html"] = System.Text.Json.JsonSerializer.Deserialize<string>(await view.ExecuteScriptAsync("document.documentElement.outerHTML"))
+        });
+        var hit = new JsonObject { ["kind"] = "web", ["name"] = "远岸来信", ["bookUrl"] = catalog.AbsoluteUri };
+        var inspected = await BuildOnlineBookAsync(hit, (JsonObject)visible!);
+        var direct = await BuildOnlineBookAsync(hit);
+        var chapter = new JsonObject { ["url"] = baseUrl + "/paged-book/chapters/1.html", ["title"] = "第1章 河岸" };
+        var oldCache = inspected.S("id") + "\n" + inspected.S("sourceId") + "\n" + chapter.S("url");
+        var oldKey = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(oldCache)));
+        await File.WriteAllTextAsync(Path.Combine(store.Root, "cache", oldKey + ".json"), """["字号：特大","旧缓存含网页控件"]""");
+        var text = (await LoadOnlineChapterAsync(inspected, chapter)).Select(p => p?.GetValue<string>()).ToArray();
+        string[] Expected() => Enumerable.Range(1, 10).Select(i => "第" + i + "章 河岸").ToArray();
+        check(inspected["chapters"].Objects().Select(row => row.S("title")).SequenceEqual(Expected()) &&
+            direct["chapters"].Objects().Select(row => row.S("title")).SequenceEqual(Expected()),
+            $"both web identification paths follow a catalog dropdown and next link, dedupe overlaps and retain a two-row final page (visible {inspected.I("total")}, network {direct.I("total")})");
+        check(text.SequenceEqual(new[] { WebStoryText(1), WebStoryText(2) }),
+            "static chapter pagination keeps both pages of story text and discards styling controls, banners, hidden text, and stale cached output");
+
+        var subset = J.Array(inspected["chapters"].Objects().Skip(3).Take(4));
+        inspected["chapters"] = subset;
+        inspected["total"] = subset.Count;
+        var bookId = inspected.S("id");
+        store.Books.Add(inspected);
+        store.Progress[bookId] = NewProgress(1, "第5章 河岸", .43);
+        try
+        {
+            check(CanRefreshShelfToc(inspected), "an existing webpage book with a recognized directory can refresh its catalog");
+            await CheckShelfBookAsync(inspected);
+            check(inspected.I("total") == 10 && store.Progress[bookId].I("ci") == 4 && store.Progress[bookId].D("pct") == .43,
+                "refreshing a saved webpage book fills earlier and later catalog pages while retaining its reading position");
+        }
+        finally
+        {
+            store.Progress.Remove(bookId);
+            store.Books.Remove(inspected);
+        }
+
+        var rendered = await GetRenderedChapterAsync(new Uri(baseUrl + "/paged-rendered/1.html"), "#chaptercontent");
+        check(rendered["paras"] is JsonArray lines && lines.Select(line => line?.GetValue<string>())
+                .SequenceEqual(new[] { WebStoryText(1), WebStoryText(2) }) &&
+            rendered["next"].S("url").EndsWith("/paged-rendered/2.html", StringComparison.Ordinal),
+            "rendered chapter stitches the visible pages and preserves the separate next chapter");
+        ResetRenderedChapters();
+    }
+
+    private async Task TestBrowserOnlyBookAsync(string baseUrl, Action<bool, string> check)
+    {
+        var tls = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        tls.Start();
+        using var cancel = new CancellationTokenSource();
+        async Task RejectTlsAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    using var connection = await tls.AcceptTcpClientAsync(cancel.Token);
+                    await using var wire = connection.GetStream();
+                    if (await wire.ReadAsync(new byte[4096], cancel.Token) > 0)
+                        await wire.WriteAsync("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), cancel.Token);
+                }
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+            catch (System.Net.Sockets.SocketException) when (cancel.IsCancellationRequested) { }
+        }
+        var rejecting = RejectTlsAsync();
+        JsonObject? book = null;
+        try
+        {
+            var uri = new Uri(baseUrl + $"/browser-only/{((IPEndPoint)tls.LocalEndpoint).Port}/catalog/1");
+            var view = await OpenWebPageAsync(uri);
+            await WaitForAsync(async () => await view.ExecuteScriptAsync("!!document.querySelector('#browser-book')") == "true");
+            var captured = System.Text.Json.JsonSerializer.Deserialize<string>(await view.ExecuteScriptAsync("document.documentElement.outerHTML"));
+            var direct = await engine.RunAsync("inspectWeb", new() { ["url"] = uri.AbsoluteUri, ["html"] = captured });
+            check(direct?["toc"].B("partial") == true && direct?["toc"]?["chapters"] is JsonArray { Count: 4 },
+                "the native path reproduces a partial directory when follow-up URLs fail the TLS handshake");
+            var (url, inspected) = await InspectWebDocumentAsync(view);
+            book = await BuildOnlineBookAsync(new() { ["kind"] = "web", ["name"] = "测试", ["bookUrl"] = url.AbsoluteUri }, inspected);
+            var chapters = book["chapters"].Objects().ToArray();
+            check(book.S("name") == "石桥来信" && !book.B("webTocPartial") && chapters.Length == 10 &&
+                chapters.Select((chapter, i) => chapter.S("title").StartsWith(i == 1 ? "第 二章" : $"第{i + 1}章", StringComparison.Ordinal)).All(match => match) &&
+                chapters[1].S("url") == chapters[2].S("url"),
+                "browser directory recognition collects every range, uses the actual book name and preserves distinct labels sharing an address");
+            var nativeFailed = false;
+            try { await LoadOnlineChapterAsync(book, chapters[0]); }
+            catch (IOException e) { nativeFailed = e.Message.Contains("SSL", StringComparison.OrdinalIgnoreCase); }
+            check(nativeFailed, "the chapter fails with an SSL error on the native path");
+            await AddPreviewToShelfAsync(book);
+            await OpenReaderAsync(book, 0);
+            check(readingToken != "" && book["chapters"]![0].B("browserRendered") &&
+                await readerWeb!.ExecuteScriptAsync("document.querySelector('.chapter p').textContent.startsWith('林澈撑着旧伞')") == "true",
+                "opening the saved book recovers through its browser session and renders chapter text");
+        }
+        finally
+        {
+            if (readerBook is not null) await CloseReaderAsync();
+            if (book is not null)
+            {
+                store.Progress.Remove(book.S("id"));
+                store.Books.Remove(book);
+            }
+            cancel.Cancel();
+            tls.Stop();
+            await rejecting;
+        }
+    }
+
+    private static string BrowserOnlyBookPage(string path)
+    {
+        var parts = path.Split('/');
+        var root = $"/browser-only/{parts[2]}";
+        if (parts[3] == "chapter")
+            return $"<title>第1章 石桥</title><h1>第1章 石桥</h1><div id='htmlContent' class='txtnav'><p>{WebStoryText(1)}</p></div>";
+        var page = int.Parse(parts[4]);
+        var start = (page - 1) * 4 + 1;
+        var rows = string.Concat(Enumerable.Range(start, page == 3 ? 2 : 4).Select(number =>
+            $"""<li><a href='{root}/chapter/{(number == 2 ? 3 : number)}'>{(number == 2 ? "第 二章" : $"第{number}章")} 石桥</a></li>"""));
+        var latest = string.Concat(Enumerable.Range(31, 4).Select(number =>
+            $"<li><a href='{root}/chapter/{number}'>第{number}章 最新</a></li>"));
+        var pager = string.Concat(Enumerable.Range(1, 3).Select(number =>
+            $"<option value='{root}/catalog/{number}'>{(number - 1) * 4 + 1} - {number * 4}章</option>"));
+        return $"""
+            <meta property="og:novel:book_name" content="石桥来信"><h1 class="logo">测试站</h1><h1>石桥来信</h1>
+            <div id="browser-book"><h2>《石桥来信》最新章节</h2><div class="section-box"><ul class="list">{latest}</ul></div>
+            <h2>《石桥来信》正文</h2><div class="section-box"><ul class="list">{rows}</ul></div></div>
+            <select id="indexselect">{pager}</select>
+            """;
+    }
+
+    private static string WebStoryText(int page) => string.Concat(Enumerable.Repeat(
+        page == 1 ? "林澈撑着旧伞走到河边，等一只渡船从雾里出现。" : "船夫放下木桨靠上岸边，把一封旧信交给了林澈。", 12));
+
+    private static string PagedWebDirectory(string path)
+    {
+        var (first, count, pager) = path.EndsWith("page=3") ? (9, 2, """<nav class="pagination"><a href="?page=1">1</a></nav>""") :
+            path.EndsWith("page=2") ? (4, 5, """<nav class="pagination"><a rel="next" href="?page=3">下一页</a></nav>""") :
+            (1, 4, """<select id="catalog-page"><option value="?page=1" selected>第1页</option><option value="?page=2">第2页</option></select>""");
+        var chapters = string.Concat(Enumerable.Range(first, count)
+            .Select(i => $"<a href='/paged-book/chapters/{i}.html'>第{i}章 河岸</a>"));
+        return $"<title>远岸来信</title><h1>远岸来信</h1><div id='paged-directory'>{chapters}</div>{pager}";
+    }
+
+    private static string PagedWebChapter(string path)
+    {
+        var page = path.EndsWith("1_2.html") ? 2 : 1;
+        var nav = page == 1 ? """<a rel="next" href="1_2.html">下一页</a>""" : """<a rel="next" href="2.html">下一章</a>""";
+        return $$"""
+            <title>第1章 河岸（{{page}}/2）</title><h1>第1章 河岸</h1>
+            <article id="chaptercontent">
+                <div class="reader-toolbar">字体大小 宋体 24px 背景颜色</div>
+                <div class="recommendations">这是一段推荐书单文字，不属于章节正文。</div>
+                <p hidden>隐藏的推广文字不应被朗读。</p><p style="display:none">这里也不是正文。</p>
+                <p><span style="font-size:28px;color:crimson;font-family:serif">{{WebStoryText(page)}}</span></p>
+                <p>字号：特大</p>
+                <nav class="pagination">第{{page}}/2页{{nav}}</nav>
+                <aside>广告与站点推荐。</aside>
+            </article>
+            """;
+    }
+
+    private static string PagedRenderedChapter(string path)
+    {
+        var page = path.EndsWith("1_2.html") ? 2 : 1;
+        var next = page == 1 ? """<a rel="next" href="1_2.html">下一页</a>""" : """<a rel="next" href="2.html">下一章</a>""";
+        return $$"""
+            <title>第1章 河岸（{{page}}/2）</title><h1>第1章 河岸（{{page}}/2）</h1>
+            <nav>{{next}}</nav><article id="chaptercontent"><div role="status">正文加载中</div></article>
+            <script>
+            setTimeout(() => {
+                document.querySelector('article').innerHTML =
+                    '<div class="reader-toolbar">字体设置 24px</div><p style="opacity:0">不可见文字</p>' +
+                    '<p><span style="font-size:28px">{{WebStoryText(page)}}</span></p><footer>站点页脚</footer>';
+            }, 100);
+            </script>
+            """;
     }
 
     private static async Task WaitForAsync(Func<Task<bool>> check)
@@ -1628,8 +1814,16 @@ public sealed partial class MainWindow
                 await using var wire = client.GetStream();
                 using var request = new StreamReader(wire, Encoding.ASCII, leaveOpen: true);
                 var line = await request.ReadLineAsync(token) ?? "";
-                while (await request.ReadLineAsync(token) is { Length: > 0 }) { }
+                bool nativeRequest = false;
+                while (await request.ReadLineAsync(token) is { Length: > 0 } header)
+                    nativeRequest |= header.StartsWith("User-Agent:", StringComparison.OrdinalIgnoreCase) && header.Contains("Legado.UI3");
                 var path = line.Split(' ').ElementAtOrDefault(1) ?? "/";
+                if (nativeRequest && path.StartsWith("/browser-only/") && int.TryParse(path.Split('/')[2], out var tlsPort))
+                {
+                    await wire.WriteAsync(Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{tlsPort}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), token);
+                    continue;
+                }
                 if (path.StartsWith("/diagnostic-search-error?"))
                 {
                     await wire.WriteAsync("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), token);
@@ -1668,6 +1862,7 @@ public sealed partial class MainWindow
                     if ({{chapterNumber}} < 70 && document.cookie.includes('web_fixture=1')) {
                         setTimeout(() => {
                             reading.innerHTML = '<p style="opacity:0">不可见测试正文</p>' +
+                                '<div class="reader-toolbar"><span>字体大小面板</span>宋体 20px</div>' +
                                 '<p>网页正常加载的章节正文。这是公开样例，用于验证书架打开网页后的正文显示。</p>'.repeat(40);
                         }, {{chapterNumber}} === 69 ? 450 : 0);
                     } else {
@@ -1676,6 +1871,10 @@ public sealed partial class MainWindow
                     }
                     </script>
                     """ :
+                    path.StartsWith("/paged-book/catalog") ? PagedWebDirectory(path) :
+                    path.StartsWith("/paged-book/chapters/") ? PagedWebChapter(path) :
+                    path.StartsWith("/paged-rendered/") ? PagedRenderedChapter(path) :
+                    path.StartsWith("/browser-only/") ? BrowserOnlyBookPage(path) :
                     path.StartsWith("/rank?") ? "<div class='rank'><a href='/book'>" + (path.Contains("other=1") ? "另一榜单" : path.Contains("page=2") ? "第二页首位" : "点击首位") +
                     "</a><img src='/cover.jpg'></div><div class='rank'><a href='/book-two'>" + (path.Contains("page=2") ? "第二页次位" : "点击次位") + "</a></div>" +
                     (path.Contains("page=1") ? "<div class='rank'><a href='/book-three'>点击第三位</a></div><div class='rank'><a href='/book-four'>点击第四位</a></div>" : "") :
