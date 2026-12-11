@@ -47,8 +47,8 @@ public sealed partial class MainWindow
         var directory = Button("目录", ToggleDirectory);
         var bookmark = ActionButton("加书签", AddBookmarkAsync);
         var readerSettings = new Pivot();
-        readerSettings.Items.Add(new PivotItem { Header = "排版", Content = ReadingSettings(reader: true) });
-        readerSettings.Items.Add(new PivotItem { Header = "朗读", Content = Ui.Scroll(SpeechSettings(reader: true)) });
+        readerSettings.Items.Add(new PivotItem { Header = "排版", VerticalContentAlignment = VerticalAlignment.Stretch, Content = ReadingSettings(reader: true) });
+        readerSettings.Items.Add(new PivotItem { Header = "朗读", VerticalContentAlignment = VerticalAlignment.Stretch, Content = Ui.Scroll(SpeechSettings(reader: true)) });
         readerSettingsPane = ReaderPane("阅读设置", readerSettings);
         var typography = Button("排版", ToggleReaderSettings);
         AutomationProperties.SetName(typography, "阅读设置");

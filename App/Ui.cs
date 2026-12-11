@@ -77,6 +77,7 @@ public sealed class BookRow : INotifyPropertyChanged
     public JsonObject Data { get; }
     public string Id => Data.S("id");
     public string Name => Data.S("name", "未命名");
+    public string CoverLetter => System.Globalization.StringInfo.GetNextTextElement(Name);
     public string Author => Data.S("author") is { Length: > 0 } author ? author : "佚名";
     public string? Cover => Uri.TryCreate(Data.S("cover"), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" ? uri.AbsoluteUri : null;
     public string Chapter { get; private set; } = "";

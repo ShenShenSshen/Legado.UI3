@@ -59,8 +59,8 @@ public sealed partial class MainWindow
                 <StackPanel Width="{{coverSize}}" Spacing="6" Padding="5,6,5,13">
                   <Border Height="{{(coverSize - 10) * 3 / 2}}" CornerRadius="6">
                     <Grid Background="{Binding CoverTint}">
-                      <TextBlock Text="{Binding Name}" Foreground="White" FontFamily="SimSun" FontSize="19" MaxLines="4"
-                                 TextWrapping="Wrap" TextTrimming="CharacterEllipsis" Margin="13,21" VerticalAlignment="Top"/>
+                      <TextBlock Text="{Binding CoverLetter}" Foreground="White" FontFamily="SimSun" FontSize="40"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
                       <Image Source="{Binding Cover}" Stretch="UniformToFill" AutomationProperties.AccessibilityView="Raw"/>
                     </Grid>
                   </Border>
@@ -319,13 +319,14 @@ public sealed partial class MainWindow
 
     private FrameworkElement ShelfDetails(BookRow row, Action? dismiss = null)
     {
-        const double width = 144;
-        var cover = new Border { Width = width, Height = 208, CornerRadius = new(7), Background = row.CoverTint };
+        const double width = 64;
+        var cover = new Border { Width = width, Height = 96, CornerRadius = new(6), Background = row.CoverTint };
+        AutomationProperties.SetAccessibilityView(cover, AccessibilityView.Raw);
         var coverTitle = new TextBlock
         {
-            Text = row.Name, FontFamily = new("SimSun"), FontSize = 21, Margin = new(13, 23, 13, 10),
-            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), MaxLines = 4, TextWrapping = TextWrapping.Wrap,
-            TextTrimming = TextTrimming.CharacterEllipsis
+            Text = row.CoverLetter, FontFamily = new("SimSun"), FontSize = 27,
+            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
         };
         var coverLayer = new Grid { Children = { coverTitle } };
         if (row.Cover is { } uri)
@@ -333,12 +334,13 @@ public sealed partial class MainWindow
                 Stretch = Stretch.UniformToFill });
         cover.Child = coverLayer;
 
-        var title = Ui.Text(row.Name, 24);
+        var title = Ui.Text(row.Name, 21);
         title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         title.MaxLines = 2;
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         var names = Ui.Stack(title, Ui.Text(row.Author, 14, true));
         names.Spacing = 4;
+        names.VerticalAlignment = VerticalAlignment.Center;
         var progress = new ProgressBar { Value = row.Percent, VerticalAlignment = VerticalAlignment.Center };
         AutomationProperties.SetName(progress, "全书阅读进度");
         var chapter = Ui.Text(row.Chapter, 14, true);
@@ -351,7 +353,8 @@ public sealed partial class MainWindow
         var read = ActionButton(row.ReadLabel, () => { dismiss?.Invoke(); return OpenReaderAsync(row.Data); }, true);
         read.HorizontalAlignment = HorizontalAlignment.Stretch;
         read.HorizontalContentAlignment = HorizontalAlignment.Center;
-        var content = Ui.Stack(cover, names, reading, read);
+        var content = Ui.Stack(Ui.Columns("Auto,*", cover, names), reading, read);
+        content.Spacing = 12;
         content.Padding = new(2, 5, 4, 12);
         if (CanRefreshShelfToc(row.Data))
         {

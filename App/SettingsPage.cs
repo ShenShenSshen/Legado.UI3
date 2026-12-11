@@ -93,8 +93,12 @@ public sealed partial class MainWindow
             SliderSetting("段距", "paraGapEm", 0, 2, 0.1, 0.5, () => RefreshReaderAppearanceAsync(false)),
             SliderSetting("正文宽度", "readingWidth", 420, 1400, 20, 760, () => RefreshReaderAppearanceAsync(false)),
             ToggleSetting("滚动时加载下一章", "autoCacheNext", true));
-        if (reader) body.MaxWidth = 372;
-        return reader ? new ScrollViewer { Content = body, MaxHeight = 445, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } : body;
+        if (!reader) return body;
+        var mode = body.Children[0];
+        body.Children.RemoveAt(0);
+        body.Children.Insert(body.Children.Count - 1, mode);
+        body.VerticalAlignment = VerticalAlignment.Top;
+        return Ui.Scroll(body);
     }
 
     private FrameworkElement SpeechSettings(bool reader = false)
@@ -371,13 +375,14 @@ public sealed partial class MainWindow
 
     private FrameworkElement BackupSettings()
     {
-        var controls = Ui.Stack(
+        var controls = Ui.Stack(Ui.AdaptiveCommands(
             ActionButton("导出备份", ExportBackupAsync, true),
             ActionButton("从备份恢复", async () =>
             {
                 var files = await PickFilesAsync("*");
                 if (files.Count > 0) await RestoreBackupAsync(files[0].Path);
-            }),
+            })));
+        var maintenance = Ui.AdaptiveCommands(
             ActionButton("打开数据目录", async () => { await Launcher.LaunchFolderPathAsync(store.Root); }),
             ActionButton("清理在线章节缓存", async () =>
             {
@@ -388,13 +393,14 @@ public sealed partial class MainWindow
                 ShowNotice("章节缓存已清理");
             }));
         if (store.HasStarterProfiles)
-            controls.Children.Insert(0, ActionButton("补充预置", async () =>
+            controls.Children.Add(ActionButton("补充预置", async () =>
             {
                 var (sources, voices) = await store.AddStarterProfilesAsync();
                 ShowNotice(sources == 0 && voices == 0
                     ? "预置书源和音色已齐全"
                     : $"已添加 {sources} 个书源和 {voices} 个音色");
             }));
+        controls.Children.Add(maintenance);
         return controls;
     }
 

@@ -192,8 +192,8 @@ public sealed partial class MainWindow
             if (loadedBook is { } book) await AddPreviewToShelfAsync(book);
         });
         trial.IsEnabled = add.IsEnabled = false;
-        var details = Ui.Rows("Auto,Auto,Auto,Auto,*,Auto", detailHeading, sourceList, intro, message, chapters,
-            Ui.AdaptiveCommands(trial, add, webpage, retry));
+        var details = Ui.Rows("Auto,Auto,Auto,Auto,Auto,*", detailHeading, sourceList,
+            Ui.AdaptiveCommands(trial, add, webpage, retry), intro, message, chapters);
         details.RowSpacing = 8;
         var panel = Ui.Panel(details);
         panel.Padding = new Thickness(14);
