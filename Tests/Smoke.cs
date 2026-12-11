@@ -24,6 +24,7 @@ public sealed partial class MainWindow
         {
             await initialization;
             Check(true, "WinUI and both WebView2 hosts initialized");
+            await TestStarterProfilesAsync(Check);
             foreach (var route in new[] { "search", "explore", "sources", "addons", "settings", "shelf" }) SelectPage(route);
             await Task.Delay(200);
             Check(true, "all navigation pages constructed");
@@ -1400,6 +1401,51 @@ public sealed partial class MainWindow
             SelectPage("shelf");
             await store.SaveAsync();
         }
+    }
+
+    private async Task TestStarterProfilesAsync(Action<bool, string> check)
+    {
+        var profilePath = Path.Combine(store.Root, "starter-fixture.json");
+        var source = SourceImport.Normalize(new() { ["name"] = "预置样例", ["url"] = "https://example.invalid" });
+        var voice = HttpVoice.Parse("http://localhost:65530/synthetic?text={{speakText}}").Voices.Single();
+        var voices = System.Text.Json.JsonSerializer.SerializeToNode(new[] { voice })!;
+        var bundle = new JsonObject
+        {
+            ["sources"] = new JsonArray(source.DeepClone()),
+            ["voices"] = voices,
+            ["voiceURI"] = voice.Id
+        };
+        await File.WriteAllTextAsync(profilePath, bundle.ToJsonString());
+
+        var first = new AppStore(Path.Combine(store.Root, "first-install"), profilePath);
+        var reopened = new AppStore(first.Root, profilePath);
+        check(JsonNode.DeepEquals(reopened.Sources.Single(), source) &&
+              reopened.Voices.Load().Single().Id == voice.Id &&
+              reopened.Settings["tts"].S("voiceURI") == voice.Id,
+            "a new installation persists its supplied sources, voices and selection");
+
+        reopened.Sources[0]!["enabled"] = false;
+        reopened.Settings["tts"]!["voiceURI"] = "";
+        var custom = HttpVoice.Parse("http://localhost:65530/existing?text={{speakText}}").Voices.Single();
+        await reopened.Voices.SaveAsync([custom]);
+        await reopened.SaveAsync();
+        var existing = new AppStore(first.Root, profilePath);
+        check(existing.Sources.Count == 1 && !existing.Sources[0].B("enabled", true) &&
+              existing.Voices.Load().Single().Id == custom.Id && existing.Settings["tts"].S("voiceURI") == "",
+            "starter profiles do not modify an existing source, voice library or selection");
+
+        existing.Sources.Clear();
+        await existing.SaveAsync();
+        check(new AppStore(first.Root, profilePath).Sources.Count == 0,
+            "deleted starter sources do not return after restart");
+
+        var voiceOnly = Path.Combine(store.Root, "only-existing-voices");
+        Directory.CreateDirectory(voiceOnly);
+        await new HttpVoiceLibrary(voiceOnly).SaveAsync([custom]);
+        var merged = new AppStore(voiceOnly, profilePath);
+        check(merged.Sources.Count == 1 && merged.Voices.Load().Single().Id == custom.Id &&
+              merged.Settings["tts"].S("voiceURI") == "",
+            "starter sources can initialize without replacing a standalone voice library");
     }
 
     private async Task TestDirectoryReviewAsync(JsonObject book, Action<bool, string> check)

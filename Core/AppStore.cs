@@ -15,12 +15,22 @@ public sealed class AppStore
     public string? LoadWarning { get; private set; }
 
     public AppStore(string? root = null)
+        : this(root, Path.Combine(AppContext.BaseDirectory, "Assets", "Starter", "profiles.json"))
+    { }
+
+    internal AppStore(string? root, string starterProfiles)
     {
         Root = root ?? DefaultRoot();
         Voices = new(Root);
         Directory.CreateDirectory(Root);
         State = Defaults();
         var file = Path.Combine(Root, "data.json");
+        if (!File.Exists(file) && File.Exists(starterProfiles))
+        {
+            try { InstallStarterProfiles(file, starterProfiles); }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            { LoadWarning = "预置书源和音色未能导入"; }
+        }
         if (File.Exists(file))
         {
             try { State = Prepare(JsonNode.Parse(File.ReadAllText(file)) as JsonObject ?? throw new InvalidDataException("存档格式错误")); }
@@ -31,6 +41,34 @@ public sealed class AppStore
                 LoadWarning = "存档未能读取，原文件已保留：" + e.Message;
             }
         }
+    }
+
+    private void InstallStarterProfiles(string dataFile, string profileFile)
+    {
+        if (JsonNode.Parse(File.ReadAllText(profileFile)) is not JsonObject bundle ||
+            bundle["sources"] is not JsonArray sources || sources.Any(item => item is not JsonObject) ||
+            bundle["voices"] is not JsonArray voices || voices.Any(item => item is not JsonObject))
+            throw new InvalidDataException("预置配置格式错误");
+
+        var initial = Defaults();
+        initial["sources"] = sources.DeepClone();
+        if (TryCreateProfileFile(Voices.FilePath, voices))
+            initial["settings"]!["tts"]!["voiceURI"] = bundle.S("voiceURI");
+        TryCreateProfileFile(dataFile, initial);
+    }
+
+    private static bool TryCreateProfileFile(string path, JsonNode contents)
+    {
+        if (File.Exists(path)) return false;
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, contents.ToJsonString(J.Pretty));
+            File.Move(temporary, path);
+            return true;
+        }
+        catch (IOException) when (File.Exists(path)) { return false; }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
     internal static string DefaultRoot()

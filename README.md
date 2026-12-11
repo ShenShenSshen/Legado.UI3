@@ -62,6 +62,8 @@ Legado·UI3 把 Legado 手机端的书源规则和阅读流程带到 Windows。�
 
 应用适用于 Windows 10 2004 及更新版本的 x64 系统，阅读界面使用 Microsoft Edge WebView2 Runtime。下载页同时提供 `SHA256SUMS.txt`。[获取最新正式版](https://github.com/ShenShenSshen/Legado.UI3/releases/latest)
 
+正式版安装包和便携包自 v1.0.9 起带有预置书源与网络音色。第一次启动时会在空数据目录导入。重新安装或自动更新时，应用继续使用原有书源、音色和阅读数据。部分预置书源需要自行登录或配置服务地址。
+
 1. **读本地书**。进入「书架」，拖入 TXT 或 EPUB，也可按 `Ctrl+O` 选择文件。阅读器内按 `F11` 切换全屏。
 2. **读网络书**。在「书源 → 导入」选择网络链接、本地文件或粘贴 JSON。启用书源后去「搜索」找书，可选来源和章节试读。也可以用「浏览」看分类和榜单。可用内容由站点和导入的规则决定。
 3. **从网页开始阅读**。在「搜索」切到「网页」，打开地址后选择「识别书籍」。支持识别的分页目录会自动合并。章节有「下一页」时，阅读器会连起来显示正文。已经加入书架的网页书可以在详情里选择「更新目录」。站点的登录和订阅要求仍适用。
@@ -92,7 +94,7 @@ dotnet publish .\Legado.UI3.csproj -c Release -p:Platform=x64 -o .\publish\win-x
 .\Tests\Run-Smoke.ps1 -GitHub -WebDav
 ```
 
-测试使用独立数据目录，覆盖书源检测、搜索切源、批量检查目录、朗读续播、网页分页目录与正文、备份与更新。构建 EXE 安装器时，先完成上述发布，再运行 `ISCC.exe /DAppVersion=1.0.8 .\tools\Installer.iss`。
+测试使用独立数据目录，覆盖预置配置导入、书源检测、搜索切源、批量检查目录、朗读续播、网页分页目录与正文、备份与更新。构建 EXE 安装器时，先完成上述发布，再运行 `ISCC.exe /DAppVersion=1.0.9 .\tools\Installer.iss`。
 
 反馈问题时请附上版本、复现步骤，以及已脱敏的报错或截图。[GitHub Issues](https://github.com/ShenShenSshen/Legado.UI3/issues)
 

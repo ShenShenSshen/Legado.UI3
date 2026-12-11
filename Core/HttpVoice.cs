@@ -231,7 +231,7 @@ public sealed record HttpVoice(string Name, string Url, string Method, JsonNode?
 public sealed class HttpVoiceLibrary(string root)
 {
     private readonly SemaphoreSlim changes = new(1);
-    private string FilePath => Path.Combine(root, "tts-voices.json");
+    internal string FilePath => Path.Combine(root, "tts-voices.json");
     public List<HttpVoice> Load() => File.Exists(FilePath)
         ? JsonSerializer.Deserialize<List<HttpVoice>>(File.ReadAllText(FilePath)) ?? []
         : [];
