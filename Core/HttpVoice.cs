@@ -242,24 +242,41 @@ public sealed class HttpVoiceLibrary(string root)
     private static List<HttpVoice> Merge(List<HttpVoice> existing, IReadOnlyList<HttpVoice> imported) =>
         existing.Concat(imported).GroupBy(voice => voice.Id).Select(group => group.Last()).ToList();
 
-    internal async Task RestoreAsync(IReadOnlyList<HttpVoice> imported, Func<Task> saveState)
+    internal Task RestoreAsync(IReadOnlyList<HttpVoice> imported, Func<Task> saveState) =>
+        SaveWithStateAsync(original => Merge(original, imported), saveState);
+
+    internal async Task<int> AddMissingAsync(IReadOnlyList<HttpVoice> imported, Func<Task> saveState)
+    {
+        var added = 0;
+        await SaveWithStateAsync(original =>
+        {
+            var ids = original.Select(voice => voice.Id).ToHashSet();
+            var missing = imported.Where(voice => ids.Add(voice.Id)).ToArray();
+            added = missing.Length;
+            return added == 0 ? null : original.Concat(missing).ToList();
+        }, saveState);
+        return added;
+    }
+
+    private async Task SaveWithStateAsync(Func<List<HttpVoice>, List<HttpVoice>?> change, Func<Task> saveState)
     {
         await changes.WaitAsync();
         try
         {
             var existed = File.Exists(FilePath);
             var original = Load();
+            var updated = change(original);
             // Save additions before selecting them. A restart between writes can still use the previous selection.
-            await SaveAsync(Merge(original, imported));
+            if (updated is not null) await SaveAsync(updated);
             try { await saveState(); }
-            catch (Exception error)
+            catch (Exception error) when (updated is not null)
             {
                 try
                 {
                     if (existed) await SaveAsync(original);
                     else File.Delete(FilePath);
                 }
-                catch (Exception rollbackError) { throw new AggregateException("备份恢复失败，音色回退时也遇到错误。", error, rollbackError); }
+                catch (Exception rollbackError) { throw new AggregateException("保存数据失败，音色回退时也遇到错误。", error, rollbackError); }
                 throw;
             }
         }

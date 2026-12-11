@@ -1446,6 +1446,47 @@ public sealed partial class MainWindow
         check(merged.Sources.Count == 1 && merged.Voices.Load().Single().Id == custom.Id &&
               merged.Settings["tts"].S("voiceURI") == "",
             "starter sources can initialize without replacing a standalone voice library");
+
+        var oldSource = source.Copy();
+        oldSource["ruleSearch"] = new JsonObject { ["name"] = "我的规则" };
+        oldSource["enabled"] = false;
+        var another = SourceImport.Normalize(new() { ["name"] = "新增样例", ["url"] = "https://example.invalid" });
+        bundle["sources"] = new JsonArray(source.DeepClone(), another.DeepClone(), another.DeepClone());
+        bundle["voices"] = System.Text.Json.JsonSerializer.SerializeToNode(new[] { custom with { ContentType = "audio/wav" }, voice, voice });
+        await File.WriteAllTextAsync(profilePath, bundle.ToJsonString());
+        existing.Sources.Add(oldSource);
+        existing.Books.Add(new JsonObject { ["id"] = "existing-book", ["name"] = "现有书架", ["sourceId"] = oldSource.S("id") });
+        existing.Progress["existing-book"] = NewProgress(2, "第三章", .42);
+        existing.State["bookmarks"]!.AsArray().Add(new JsonObject { ["bookId"] = "existing-book", ["ci"] = 2 });
+        existing.Settings["tts"]!["voiceURI"] = custom.Id;
+        await existing.SaveAsync();
+        var before = existing.State.Copy();
+        check(await existing.AddStarterProfilesAsync() == (1, 1), "supplement adds one missing source and voice and skips all duplicates");
+        var supplemented = new AppStore(existing.Root, profilePath);
+        var after = supplemented.State.Copy();
+        check(supplemented.Sources.Count == 2 && JsonNode.DeepEquals(supplemented.Sources[0], oldSource) &&
+              supplemented.Voices.Load() is [var kept, var added] && kept.Id == custom.Id &&
+              kept.ContentType == custom.ContentType && added.Id == voice.Id,
+            "supplement preserves source rules and enabled state and keeps the original voice configuration");
+        before.Remove("sources");
+        after.Remove("sources");
+        check(JsonNode.DeepEquals(before, after), "supplement leaves the bookshelf, progress, bookmarks and active voice unchanged");
+        var savedState = await File.ReadAllTextAsync(Path.Combine(existing.Root, "data.json"));
+        var savedVoices = await File.ReadAllTextAsync(existing.Voices.FilePath);
+        check(await existing.AddStarterProfilesAsync() == (0, 0) &&
+              await File.ReadAllTextAsync(Path.Combine(existing.Root, "data.json")) == savedState &&
+              await File.ReadAllTextAsync(existing.Voices.FilePath) == savedVoices,
+            "repeating supplement is a no-op");
+
+        var failed = new AppStore(Path.Combine(store.Root, "preset-write-failure"), Path.Combine(store.Root, "none.json"));
+        await failed.SaveAsync();
+        Directory.CreateDirectory(Path.Combine(failed.Root, "data.json.tmp"));
+        failed = new AppStore(failed.Root, profilePath);
+        var rejected = false;
+        try { await failed.AddStarterProfilesAsync(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { rejected = true; }
+        check(rejected && failed.Sources.Count == 0 && failed.Voices.Load().Count == 0,
+            "supplement rolls back newly saved voices when source persistence fails");
     }
 
     private async Task TestDirectoryReviewAsync(JsonObject book, Action<bool, string> check)

@@ -177,6 +177,7 @@ public sealed partial class MainWindow
         filter.TextChanged += (_, _) => ApplyFilter();
         flyout.Opening += (_, _) =>
         {
+            Reload();
             pickerBody.Width = Math.Max(200, Math.Min(DialogWidth(420), picker.ActualWidth + 24));
             pickerBody.Height = Math.Clamp(root.ActualHeight - 240, 156, 360);
             filter.Text = "";
@@ -368,22 +369,34 @@ public sealed partial class MainWindow
         return toggle;
     }
 
-    private FrameworkElement BackupSettings() => Ui.Stack(
-        ActionButton("导出备份", ExportBackupAsync, true),
-        ActionButton("从备份恢复", async () =>
-        {
-            var files = await PickFilesAsync("*");
-            if (files.Count > 0) await RestoreBackupAsync(files[0].Path);
-        }),
-        ActionButton("打开数据目录", async () => { await Launcher.LaunchFolderPathAsync(store.Root); }),
-        ActionButton("清理在线章节缓存", async () =>
-        {
-            if (!await ConfirmAsync("清理章节缓存", "清理在线章节缓存？之后打开未缓存的章节需要联网。", "清理")) return;
-            var directory = Path.Combine(store.Root, "cache");
-            if (Directory.Exists(directory))
-                foreach (var file in Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly)) File.Delete(file);
-            ShowNotice("章节缓存已清理");
-        }));
+    private FrameworkElement BackupSettings()
+    {
+        var controls = Ui.Stack(
+            ActionButton("导出备份", ExportBackupAsync, true),
+            ActionButton("从备份恢复", async () =>
+            {
+                var files = await PickFilesAsync("*");
+                if (files.Count > 0) await RestoreBackupAsync(files[0].Path);
+            }),
+            ActionButton("打开数据目录", async () => { await Launcher.LaunchFolderPathAsync(store.Root); }),
+            ActionButton("清理在线章节缓存", async () =>
+            {
+                if (!await ConfirmAsync("清理章节缓存", "清理在线章节缓存？之后打开未缓存的章节需要联网。", "清理")) return;
+                var directory = Path.Combine(store.Root, "cache");
+                if (Directory.Exists(directory))
+                    foreach (var file in Directory.EnumerateFiles(directory, "*.json", SearchOption.TopDirectoryOnly)) File.Delete(file);
+                ShowNotice("章节缓存已清理");
+            }));
+        if (store.HasStarterProfiles)
+            controls.Children.Insert(0, ActionButton("补充预置", async () =>
+            {
+                var (sources, voices) = await store.AddStarterProfilesAsync();
+                ShowNotice(sources == 0 && voices == 0
+                    ? "预置书源和音色已齐全"
+                    : $"已添加 {sources} 个书源和 {voices} 个音色");
+            }));
+        return controls;
+    }
 
     private async Task ExportBackupAsync()
     {

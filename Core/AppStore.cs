@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Legado.UI3.Core;
@@ -5,6 +6,7 @@ namespace Legado.UI3.Core;
 public sealed class AppStore
 {
     private readonly SemaphoreSlim writes = new(1);
+    private readonly string starterProfilesPath;
     public string Root { get; }
     internal HttpVoiceLibrary Voices { get; }
     public JsonObject State { get; private set; }
@@ -13,6 +15,7 @@ public sealed class AppStore
     public JsonObject Progress => (JsonObject)State["progress"]!;
     public JsonObject Settings => (JsonObject)State["settings"]!;
     public string? LoadWarning { get; private set; }
+    internal bool HasStarterProfiles => File.Exists(starterProfilesPath);
 
     public AppStore(string? root = null)
         : this(root, Path.Combine(AppContext.BaseDirectory, "Assets", "Starter", "profiles.json"))
@@ -20,14 +23,15 @@ public sealed class AppStore
 
     internal AppStore(string? root, string starterProfiles)
     {
+        starterProfilesPath = starterProfiles;
         Root = root ?? DefaultRoot();
         Voices = new(Root);
         Directory.CreateDirectory(Root);
         State = Defaults();
         var file = Path.Combine(Root, "data.json");
-        if (!File.Exists(file) && File.Exists(starterProfiles))
+        if (!File.Exists(file) && HasStarterProfiles)
         {
-            try { InstallStarterProfiles(file, starterProfiles); }
+            try { InstallStarterProfiles(file); }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
             { LoadWarning = "预置书源和音色未能导入"; }
         }
@@ -43,18 +47,42 @@ public sealed class AppStore
         }
     }
 
-    private void InstallStarterProfiles(string dataFile, string profileFile)
+    private (JsonObject Bundle, JsonArray Sources, JsonArray Voices) ReadStarterProfiles()
     {
-        if (JsonNode.Parse(File.ReadAllText(profileFile)) is not JsonObject bundle ||
+        if (JsonNode.Parse(File.ReadAllText(starterProfilesPath)) is not JsonObject bundle ||
             bundle["sources"] is not JsonArray sources || sources.Any(item => item is not JsonObject) ||
             bundle["voices"] is not JsonArray voices || voices.Any(item => item is not JsonObject))
             throw new InvalidDataException("预置配置格式错误");
+        return (bundle, sources, voices);
+    }
 
+    private void InstallStarterProfiles(string dataFile)
+    {
+        var (bundle, sources, voices) = ReadStarterProfiles();
         var initial = Defaults();
         initial["sources"] = sources.DeepClone();
         if (TryCreateProfileFile(Voices.FilePath, voices))
             initial["settings"]!["tts"]!["voiceURI"] = bundle.S("voiceURI");
         TryCreateProfileFile(dataFile, initial);
+    }
+
+    internal async Task<(int Sources, int Voices)> AddStarterProfilesAsync()
+    {
+        if (LoadWarning is not null) throw new IOException("请先处理数据读取错误，再补充预置");
+        var (_, sources, voices) = ReadStarterProfiles();
+        var voiceProfiles = voices.Deserialize<List<HttpVoice>>() ?? [];
+        var sourceJson = sources.ToJsonString();
+        var sourceCount = 0;
+        var voiceCount = await Voices.AddMissingAsync(voiceProfiles, async () =>
+        {
+            sourceCount = await ChangeSourcesAsync(current =>
+            {
+                if (sources.Count == 0) return 0;
+                var rows = SourceImport.Preview(sourceJson, current.Objects());
+                return SourceImport.Apply(rows, current, update: false).Added;
+            }, count => count > 0);
+        });
+        return (sourceCount, voiceCount);
     }
 
     private static bool TryCreateProfileFile(string path, JsonNode contents)
@@ -192,7 +220,7 @@ public sealed class AppStore
         });
     }
 
-    private async Task<T> ChangeSourcesAsync<T>(Func<JsonArray, T> edit)
+    private async Task<T> ChangeSourcesAsync<T>(Func<JsonArray, T> edit, Func<T, bool>? hasChanges = null)
     {
         await writes.WaitAsync();
         var old = Sources;
@@ -200,6 +228,7 @@ public sealed class AppStore
         {
             var changed = (JsonArray)old.DeepClone();
             var result = edit(changed);
+            if (hasChanges is not null && !hasChanges(result)) return result;
             State["sources"] = changed;
             await PersistAsync(State);
             return result;
