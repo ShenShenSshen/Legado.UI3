@@ -29,7 +29,7 @@ public static class Program
         {
             var directory = Core.AppStore.DefaultRoot();
             Directory.CreateDirectory(directory);
-            File.AppendAllText(Path.Combine(directory, "startup-error.txt"), $"{DateTimeOffset.Now:O} {e}\n");
+            File.AppendAllText(Path.Combine(directory, Core.FeedbackReport.StartupLog), $"{DateTimeOffset.Now:O} {e}\n");
         }
         catch (IOException) { }
     }

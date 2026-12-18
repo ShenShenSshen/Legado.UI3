@@ -28,6 +28,7 @@ public sealed partial class MainWindow
             foreach (var route in new[] { "search", "explore", "sources", "addons", "settings", "shelf" }) SelectPage(route);
             await Task.Delay(200);
             Check(true, "all navigation pages constructed");
+            await TestFeedbackReportAsync(Check);
             await TestUpdateDownloadAsync(Check);
             SelectPage("addons");
             await OpenAddonAsync(new JsonObject
@@ -1592,6 +1593,34 @@ public sealed partial class MainWindow
             return [viewport.clientWidth, viewport.clientHeight, viewport.scrollTop, block.x, block.y];
         })()
         """);
+
+    private async Task TestFeedbackReportAsync(Action<bool, string> check)
+    {
+        var folder = Path.Combine(store.Root, "feedback-fixture");
+        Directory.CreateDirectory(folder);
+        var fakeSecret = "https://example.invalid/secret-book?token=synthetic-secret";
+        var fakePath = @"C:\Users\synthetic-user\private-book.epub";
+        var stamp = $"{DateTimeOffset.Now:O}";
+        check(FeedbackReport.Create(folder).Contains("运行日志暂无记录"), "feedback report handles missing logs");
+        await File.WriteAllTextAsync(Path.Combine(folder, FeedbackReport.RuntimeLog),
+            $"{stamp} System.IO.IOException: old entry\n" + new string('x', 65536) +
+            $"\n{stamp} System.Net.Http.HttpRequestException: {fakeSecret}\n" +
+            $"   at Reader.Read() in {fakePath}:line 1\n" +
+            $"{stamp} System.Net.Http.HttpRequestException: {fakeSecret}\n" +
+            $"{stamp} Private.Book.TitleException: {fakePath}\n");
+        await File.WriteAllTextAsync(Path.Combine(folder, FeedbackReport.StartupLog),
+            $"{stamp} System.IO.FileNotFoundException: {fakePath}\n");
+        var report = FeedbackReport.Create(folder);
+        check(report.Contains("网络请求 2 次") && report.Contains("其他错误 1 次") &&
+            report.Contains("启动错误：文件缺失 1 次") && !report.Contains("文件或数据读写"),
+            "feedback parses only the recent tail and reports both log sources");
+        check(!report.Contains(fakeSecret) && !report.Contains(fakePath) && !report.Contains("Private.Book") &&
+            !report.Contains("Reader.Read"), "feedback contains no raw log fields");
+        var issue = FeedbackReport.Draft(false, report);
+        var suggestion = FeedbackReport.Draft(true);
+        check(issue.AbsolutePath.EndsWith("/issues/new") && Uri.UnescapeDataString(issue.Query).Contains(report) &&
+            !Uri.UnescapeDataString(suggestion.Query).Contains("## 环境"), "only the bug draft carries diagnostics");
+    }
 
     private async Task TestUpdateDownloadAsync(Action<bool, string> check)
     {

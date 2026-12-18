@@ -163,7 +163,7 @@ public sealed partial class MainWindow : Window
     public void ReportError(Exception error)
     {
         ShowNotice(error.Message, true);
-        try { File.AppendAllText(Path.Combine(store.Root, "errors.log"), $"{DateTimeOffset.Now:O} {error}\n"); } catch (IOException) { }
+        try { File.AppendAllText(Path.Combine(store.Root, FeedbackReport.RuntimeLog), $"{DateTimeOffset.Now:O} {error}\n"); } catch (IOException) { }
     }
     private void ShowNotice(string message, bool error = false)
     {

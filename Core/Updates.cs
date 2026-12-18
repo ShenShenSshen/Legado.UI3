@@ -9,7 +9,8 @@ internal sealed record UpdateRelease(Version Version, string FileName, Uri Url, 
 internal static class Updates
 {
     private const string Repo = "ShenShenSshen/Legado.UI3";
-    internal const string ReleasePage = "https://github.com/" + Repo + "/releases";
+    internal const string ProjectPage = "https://github.com/" + Repo;
+    internal const string ReleasePage = ProjectPage + "/releases";
     private const string LatestApi = "https://api.github.com/repos/" + Repo + "/releases/latest";
     internal static readonly Version CurrentVersion = new(typeof(Updates).Assembly.GetName().Version!.ToString(3));
     private static readonly HttpClient Client = new(new HttpClientHandler { UseCookies = false })

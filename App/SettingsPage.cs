@@ -26,7 +26,7 @@ public sealed partial class MainWindow
         {
             ("阅读", ReadingSettings()), ("朗读", SpeechSettings()), ("书架", ShelfSettings()),
             ("搜索与网络", SearchSettings()), ("数据与备份", BackupSettings()), ("云端同步", CloudSettings()),
-            ("系统", SystemSettings()), ("关于", AboutSettings())
+            ("系统", SystemSettings()), ("关于与更新", AboutSettings())
         })
         {
             var heading = Ui.Text(label, 18);
@@ -329,12 +329,6 @@ public sealed partial class MainWindow
         ToggleSetting("关闭窗口时保留在托盘", "closeToTray", false),
         ToggleSetting("最小化时保留在托盘", "minimizeToTray", false));
     private void ApplyAppTheme() => root.RequestedTheme = ThemeKey switch { "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
-
-    private FrameworkElement AboutSettings() => Ui.Stack(
-        Ui.Text("Legado·UI3", 22), Ui.Text($"版本 {Updates.CurrentVersion} · Windows x64", 13, true),
-        Ui.AdaptiveCommands(ActionButton("检查更新", () => CheckForUpdatesAsync(manual: true)),
-            ActionButton("GitHub 发布页", async () => { await Launcher.LaunchUriAsync(new(Updates.ReleasePage)); }),
-            ActionButton("查看上游项目 Legado", async () => { await Launcher.LaunchUriAsync(new("https://github.com/gedoor/legado")); })));
 
     private FrameworkElement ChoiceSetting(string label, string key, string[] names, string[] values, Func<Task>? changed = null, string fallback = "")
     {
