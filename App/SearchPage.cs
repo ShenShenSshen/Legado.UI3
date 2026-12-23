@@ -36,11 +36,18 @@ public sealed partial class MainWindow
             ItemsSource = searchResults, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single,
             ItemTemplate = Ui.Template("""
                 <Grid Padding="8,10" ColumnSpacing="12">
-                  <Grid.ColumnDefinitions><ColumnDefinition Width="40"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                  <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="4"><Image Source="{Binding Cover}" Height="54" Stretch="UniformToFill"/></Border>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="52"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                  <Border Background="{Binding CoverTint}" CornerRadius="5" Height="74">
+                    <Grid>
+                      <Border Margin="4,0,0,0" BorderBrush="#45FFFFFF" BorderThickness="1,0,0,0"/>
+                      <TextBlock Text="{Binding Name}" Margin="9,9,5,4" FontFamily="SimSun" FontSize="12" Foreground="#FFFFF5DF"
+                                 TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis" AutomationProperties.AccessibilityView="Raw"/>
+                      <Image Source="{Binding Cover}" Stretch="UniformToFill"/>
+                    </Grid>
+                  </Border>
                   <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="{Binding Detail}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Detail}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
                   </StackPanel>
                 </Grid>
                 """)
@@ -136,8 +143,17 @@ public sealed partial class MainWindow
             focusSearchOnOpen = false;
             query.Loaded += (_, _) => query.Focus(FocusState.Programmatic);
         }
-        var filter = Ui.Columns("Auto,*,Auto", mode, query, Ui.Row(run, stop));
-        var layout = PageLayout(PageHeader("搜索"), filter, Ui.Row(webEngine, status), SearchDetails(list));
+        var filter = Ui.Columns("Auto,Auto,*,Auto", mode, webEngine, query, Ui.Row(run, stop));
+        query.VerticalAlignment = VerticalAlignment.Center;
+        run.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetName(mode, "搜索范围");
+        AutomationProperties.SetName(webEngine, "网页搜索引擎");
+        var controls = Ui.Stack(filter, status);
+        controls.Spacing = 6;
+        status.Visibility = Visibility.Collapsed;
+        status.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            status.Visibility = status.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible);
+        var layout = PageLayout(PageHeader("搜索"), controls, SearchDetails(list));
         layout.Unloaded += (_, _) => currentSearch?.Cancel();
         return layout;
     }
@@ -149,18 +165,29 @@ public sealed partial class MainWindow
         title.MaxLines = 2;
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         var author = Ui.Text("", 13, true);
-        var cover = new Image { Width = 54, Height = 72, Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill };
-        cover.Visibility = Visibility.Collapsed;
-        AutomationProperties.SetAccessibilityView(cover, AccessibilityView.Raw);
-        var heading = Ui.Columns("Auto,*", cover, Ui.Stack(title, author));
-        ((StackPanel)heading.Children[1]).Spacing = 4;
+        var cover = new Image { Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill };
+        var coverText = Ui.Text("", 17);
+        coverText.FontFamily = new("SimSun");
+        coverText.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.FloralWhite);
+        coverText.Margin = new(14, 15, 8, 6);
+        coverText.VerticalAlignment = VerticalAlignment.Top;
+        coverText.MaxLines = 4;
+        coverText.TextTrimming = TextTrimming.CharacterEllipsis;
+        var jacket = new Border
+        {
+            Width = 86, Height = 122, CornerRadius = new(6),
+            Child = new Grid { Children = { coverText, cover } }
+        };
+        AutomationProperties.SetAccessibilityView(jacket, AccessibilityView.Raw);
         var close = new Button { Content = "关闭", VerticalAlignment = VerticalAlignment.Top };
         AutomationProperties.SetName(close, "关闭搜索详情");
-        var detailHeading = Ui.Columns("*,Auto", heading, close);
+        var origin = Ui.Text("", 13, true);
+        origin.MaxLines = 1;
+        origin.TextTrimming = TextTrimming.CharacterEllipsis;
         var choices = new ObservableCollection<SearchSourceChoice>();
         var sourceList = new ListView
         {
-            ItemsSource = choices, SelectionMode = ListViewSelectionMode.Single, MaxHeight = 116,
+            ItemsSource = choices, SelectionMode = ListViewSelectionMode.Single, Visibility = Visibility.Collapsed,
             ItemTemplate = Ui.Template("""<TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" Padding="0,2"/>""")
         };
         AutomationProperties.SetName(sourceList, "可选来源");
@@ -192,8 +219,21 @@ public sealed partial class MainWindow
             if (loadedBook is { } book) await AddPreviewToShelfAsync(book);
         });
         trial.IsEnabled = add.IsEnabled = false;
-        var details = Ui.Rows("Auto,Auto,Auto,Auto,Auto,*", detailHeading, sourceList,
-            Ui.AdaptiveCommands(trial, add, webpage, retry), intro, message, chapters);
+        var directoryTab = new SelectorBarItem { Text = "章节目录" };
+        var sourcesTab = new SelectorBarItem { Text = "可用来源" };
+        var tabs = new SelectorBar { Items = { directoryTab, sourcesTab }, SelectedItem = directoryTab };
+        tabs.SelectionChanged += (_, _) =>
+        {
+            var directory = tabs.SelectedItem == directoryTab;
+            chapters.Visibility = directory ? Visibility.Visible : Visibility.Collapsed;
+            sourceList.Visibility = directory ? Visibility.Collapsed : Visibility.Visible;
+        };
+        var metadata = Ui.Stack(title, author, origin, Ui.AdaptiveCommands(trial, add, webpage, retry));
+        metadata.Spacing = 6;
+        metadata.VerticalAlignment = VerticalAlignment.Center;
+        var detailHeading = Ui.Columns("Auto,*,Auto", jacket, metadata, close);
+        var lists = new Grid { Children = { chapters, sourceList } };
+        var details = Ui.Rows("Auto,Auto,Auto,Auto,*", detailHeading, intro, tabs, message, lists);
         details.RowSpacing = 8;
         var panel = Ui.Panel(details);
         panel.Padding = new Thickness(14);
@@ -209,7 +249,7 @@ public sealed partial class MainWindow
             close.Visibility = wide ? Visibility.Collapsed : Visibility.Visible;
             Grid.SetColumn(panel, wide ? 1 : 0);
             Grid.SetColumnSpan(panel, wide ? 1 : 2);
-            panel.Width = wide ? Math.Clamp(layout.ActualWidth * .46, 350, 520) : double.NaN;
+            panel.Width = wide ? Math.Clamp(layout.ActualWidth * .65, 440, layout.ActualWidth - 300) : double.NaN;
             panel.Background = wide ? cardBackground : Ui.Brush("SolidBackgroundFillColorBaseBrush");
             panel.Margin = wide ? new Thickness(12, 0, 0, 0) : new Thickness(0);
             panel.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -227,6 +267,7 @@ public sealed partial class MainWindow
         {
             if (!ReferenceEquals(active, sender) || active is null) return;
             for (int i = choices.Count; i < active.Hits.Count; i++) choices.Add(new(active.Hits[i]));
+            sourcesTab.Text = $"可用来源  {choices.Count}";
         }
         void SelectResult(SearchResult? result)
         {
@@ -239,9 +280,11 @@ public sealed partial class MainWindow
             choices.Clear();
             if (result is not null)
             {
-                title.Text = result.Name;
+                tabs.SelectedItem = directoryTab;
+                jacket.Background = result.CoverTint;
+                coverText.Text = title.Text = result.Name;
                 author.Text = result.Hits[0].S("author", "作者未知");
-                cover.Source = result.Cover is { } address ? new BitmapImage(new Uri(address)) { DecodePixelWidth = 108 } : null;
+                cover.Source = result.Cover is { } address ? new BitmapImage(new Uri(address)) { DecodePixelWidth = 172 } : null;
                 cover.Visibility = cover.Source is null ? Visibility.Collapsed : Visibility.Visible;
                 result.PropertyChanged += SyncSources;
                 SyncSources(result, new(nameof(SearchResult.Detail)));
@@ -251,6 +294,7 @@ public sealed partial class MainWindow
         }
         async Task LoadSourceAsync(SearchSourceChoice source)
         {
+            tabs.SelectedItem = directoryTab;
             loading?.Cancel();
             using var operation = new CancellationTokenSource();
             loading = operation;
@@ -258,6 +302,8 @@ public sealed partial class MainWindow
             loadedBook = null;
             chapters.ItemsSource = null;
             trial.IsEnabled = add.IsEnabled = false;
+            origin.Text = source.Name;
+            directoryTab.Text = "章节目录";
             intro.Text = source.Hit.S("intro").Trim();
             intro.Visibility = intro.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             message.Text = "正在载入目录…";
@@ -274,8 +320,9 @@ public sealed partial class MainWindow
                 var contents = book["chapters"].Objects().Select(chapter => chapter.S("title")).ToArray();
                 chapters.ItemsSource = contents;
                 chapters.SelectedIndex = contents.Length == 0 ? -1 : 0;
+                directoryTab.Text = $"章节目录  {contents.Length}";
                 message.Text = contents.Length == 0 ? "暂时无法获取目录" :
-                    book.B("webTocPartial") ? $"已识别 {contents.Length} 章，部分目录页未能加载" : "目录";
+                    book.B("webTocPartial") ? "部分目录页未能加载" : "";
                 trial.IsEnabled = contents.Length > 0;
                 add.IsEnabled = true;
             }
@@ -747,6 +794,7 @@ public sealed class SearchResult(JsonObject hit) : INotifyPropertyChanged
 {
     public List<JsonObject> Hits { get; } = [hit];
     public string Name => Hits[0].S("name");
+    public Microsoft.UI.Xaml.Media.Brush CoverTint => Ui.CoverTint(Name);
     public string? Cover => Uri.TryCreate(Hits[0].S("coverUrl"), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" ? uri.AbsoluteUri : null;
     public string Detail => string.Join("  ·  ", new[] { Hits[0].S("author"), Hits.Count > 1 ? $"{Hits.Count} 个来源" : Hits[0].S("sourceName") }.Where(v => v != ""));
     public void Add(JsonObject entry)

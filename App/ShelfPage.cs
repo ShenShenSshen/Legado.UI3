@@ -16,6 +16,7 @@ public sealed partial class MainWindow
     private static readonly string[] SortKeys = ["recent", "created", "name", "author", "progress", "updated"];
     private static readonly string[] SizeKeys = ["sm", "md", "lg"];
 
+    private int shelfStatus;
     private string shelfGroup = "", shelfKind = "", shelfSelected = "", shelfQuery = "";
     private Func<JsonObject, Action>? captureShelfPosition;
     private Action? returnToShelf;
@@ -23,7 +24,13 @@ public sealed partial class MainWindow
 
     private FrameworkElement ShelfPage()
     {
-        var books = store.Books.Objects().Select(book => new BookRow(book, store.Progress)).ToArray();
+        var (coverSize, titleSize, titleColumns) = store.Settings.S("shelfSize") switch
+        {
+            "sm" => (116, 15, 5),
+            "lg" => (184, 20, 7),
+            _ => (152, 18, 6)
+        };
+        var books = store.Books.Objects().Select(book => new BookRow(book, store.Progress, titleColumns)).ToArray();
         var add = ActionButton("导入本地书", ImportBooksAsync, true);
         if (books.Length == 0)
         {
@@ -36,7 +43,16 @@ public sealed partial class MainWindow
         var search = new TextBox { Width = 190, PlaceholderText = "搜索书架", Text = shelfQuery };
         AutomationProperties.SetName(search, "搜索书架");
         var headerActions = Ui.Row(search, add);
-        var header = PageHeader("书架", headerActions);
+        var actionStrip = Ui.AdaptiveCommands(headerActions);
+        actionStrip.HorizontalAlignment = HorizontalAlignment.Right;
+        var header = Ui.Columns("Auto,*", Ui.Text("我的书架", 28), actionStrip);
+        header.SizeChanged += (_, _) =>
+        {
+            var fixedWidth = headerActions.Children.Where(child => child != search)
+                .Sum(child => child.DesiredSize.Width) + (headerActions.Children.Count - 1) * headerActions.Spacing;
+            var available = header.ActualWidth - header.Children[0].DesiredSize.Width - header.ColumnSpacing;
+            search.Width = Math.Clamp(available - fixedWidth, 110, 190);
+        };
         ((TextBlock)header.Children[0]).FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         var groupList = store.State["groups"].Objects().ToArray();
         var groups = Ui.Combo(new[] { "全部分组" }.Concat(groupList.Select(group => group.S("name"))),
@@ -49,9 +65,36 @@ public sealed partial class MainWindow
         var gridMode = ShelfViewButton("封面网格", "\uE80A");
         var listMode = ShelfViewButton("紧凑列表", "\uE8FD");
         var newGroup = ActionButton("新建分组", CreateGroupAsync);
-        var filters = Ui.AdaptiveCommands(groups, kinds, sort, Ui.Row(gridMode, listMode), newGroup);
-
-        var coverSize = store.Settings.S("shelfSize") switch { "sm" => 116, "lg" => 184, _ => 152 };
+        var tabs = new SelectorBar();
+        foreach (var label in new[] { "全部", "在读", "未读", "已读完" })
+            tabs.Items.Add(new SelectorBarItem { Text = label });
+        tabs.SelectedItem = tabs.Items[shelfStatus];
+        var filter = new Button { Content = "筛选", Flyout = new Flyout { Content = Ui.Stack(groups, kinds, newGroup) } };
+        sort.Width = 124;
+        tabs.VerticalAlignment = VerticalAlignment.Center;
+        foreach (var control in new Control[] { filter, sort, gridMode, listMode })
+        {
+            control.VerticalAlignment = VerticalAlignment.Center;
+            control.MinHeight = 32;
+        }
+        var views = Ui.Row(gridMode, listMode);
+        views.Spacing = 4;
+        var tools = Ui.Row(filter, sort, views);
+        tools.VerticalAlignment = VerticalAlignment.Center;
+        tools.HorizontalAlignment = HorizontalAlignment.Right;
+        var filters = Ui.Columns("*,Auto", tabs, tools);
+        filters.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        filters.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        filters.SizeChanged += (_, e) =>
+        {
+            var stacked = e.NewSize.Width < 540;
+            Grid.SetColumnSpan(tabs, stacked ? 2 : 1);
+            Grid.SetRow(tools, stacked ? 1 : 0);
+            Grid.SetColumn(tools, stacked ? 0 : 1);
+            Grid.SetColumnSpan(tools, stacked ? 2 : 1);
+            tools.HorizontalAlignment = stacked ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            filters.RowSpacing = stacked ? 4 : 0;
+        };
         var covers = new GridView
         {
             SelectionMode = ListViewSelectionMode.Single,
@@ -59,9 +102,23 @@ public sealed partial class MainWindow
                 <StackPanel Width="{{coverSize}}" Spacing="6" Padding="5,6,5,13">
                   <Border Height="{{(coverSize - 10) * 3 / 2}}" CornerRadius="6">
                     <Grid Background="{Binding CoverTint}">
-                      <TextBlock Text="{Binding CoverLetter}" Foreground="White" FontFamily="SimSun" FontSize="40"
-                                 HorizontalAlignment="Center" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw"/>
+                      <Border Margin="8,0,0,0" BorderThickness="1,0,0,0" BorderBrush="#42FFFFFF"/>
+                      <Border Margin="11,0,0,0" BorderThickness="1,0,0,0" BorderBrush="#33000000"/>
+                      <Grid Margin="20,18,10,16" RowSpacing="8">
+                        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                        <TextBlock Text="{Binding CoverTitle}" Foreground="#FFFFF5DF" FontFamily="SimSun" FontSize="{{titleSize}}"
+                                   TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxLines="4"/>
+                        <StackPanel Grid.Row="1" Spacing="7">
+                          <Border Background="#99F8DB9E" Width="22" Height="1" HorizontalAlignment="Left"/>
+                          <TextBlock Text="{Binding Author}" Foreground="#E6FFFFFF" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                      </Grid>
                       <Image Source="{Binding Cover}" Stretch="UniformToFill" AutomationProperties.AccessibilityView="Raw"/>
+                      <Button Name="BookActions" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="6"
+                              Padding="7" Visibility="Collapsed" AutomationProperties.Name="书籍操作">
+                        <FontIcon Glyph="&#xE712;" FontSize="15"/>
+                      </Button>
+                      <ProgressBar Value="{Binding Percent}" VerticalAlignment="Bottom" Height="3" Background="Transparent" Foreground="#FFF1CB83"/>
                     </Grid>
                   </Border>
                   <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
@@ -105,17 +162,10 @@ public sealed partial class MainWindow
         var items = new Grid { Children = { covers, compactList, noMatch } };
         var details = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(details, "书籍详情面板");
-        var dock = new Border
-        {
-            Width = 270, BorderThickness = new(1, 0, 0, 0), Padding = new(20, 0, 0, 0),
-            BorderBrush = Ui.Brush("DividerStrokeColorDefaultBrush"), Child = Ui.Scroll(details)
-        };
+        var backdrop = new Border { Opacity = .13, CornerRadius = new(12) };
         BookRow? selected = null;
-        var quickTitle = Ui.Text("");
-        quickTitle.TextWrapping = TextWrapping.NoWrap;
-        quickTitle.TextTrimming = TextTrimming.CharacterEllipsis;
         var quickRead = ActionButton("继续阅读", () => selected is { } row ? OpenReaderAsync(row.Data) : Task.CompletedTask, true);
-        var flyout = new Flyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.TopEdgeAlignedRight };
+        var flyout = new Flyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
         var more = new Button { Content = "详情", Flyout = flyout };
         flyout.Opening += (_, _) =>
         {
@@ -127,27 +177,60 @@ public sealed partial class MainWindow
         };
         // Keep a valid presenter before the first opening.
         flyout.Content = new Grid();
-        var quick = Ui.Columns("*,Auto,Auto", quickTitle, more, quickRead);
-        var collection = Ui.Rows("Auto,*,Auto", filters, items, quick);
-        collection.RowSpacing = 12;
-        var split = Ui.Columns("*,Auto", collection, dock);
-        split.ColumnSpacing = 18;
+        var update = ActionButton("更新目录", async () =>
+        {
+            if (selected is not { } row) return;
+            await CheckShelfBookAsync(row.Data);
+            row.UpdateReadingProgress(store.Progress);
+            if (row == selected) RenderBook(row);
+            ShowNotice(ShelfUpdateText(row.Data));
+        });
+        var quick = Ui.Columns("Auto,Auto,Auto", update, more, quickRead);
+        quick.ColumnSpacing = 8;
+        quick.VerticalAlignment = VerticalAlignment.Center;
+        var banner = Ui.Columns("*,Auto", details, quick);
+        banner.Padding = new(16, 12, 16, 12);
+        var feature = new Grid { Children = { backdrop, banner } };
+        void UpdateActions() => update.Visibility = feature.ActualWidth >= 700 && selected is { } row && CanRefreshShelfToc(row.Data)
+            ? Visibility.Visible : Visibility.Collapsed;
+        feature.SizeChanged += (_, _) => UpdateActions();
+        flyout.Closed += (_, _) =>
+        {
+            details.Tag = null;
+            ArrangeDetails();
+        };
+        var split = Ui.Rows("Auto,Auto,*", feature, filters, items);
+        split.RowSpacing = 10;
         var listVisible = store.Settings.B("shelfList");
         var synchronizing = false;
         var updatingViewButtons = false;
 
         void ArrangeDetails()
         {
-            var wide = split.ActualWidth >= 850;
-            var dockVisibility = wide && selected is not null ? Visibility.Visible : Visibility.Collapsed;
-            dock.Visibility = dockVisibility;
-            split.ColumnSpacing = dockVisibility == Visibility.Visible ? 18 : 0;
-            quick.Visibility = !wide && selected is not null ? Visibility.Visible : Visibility.Collapsed;
-            if (dockVisibility == Visibility.Visible && selected is { } row && !ReferenceEquals(details.Tag, row))
+            UpdateActions();
+            feature.Visibility = selected is null ? Visibility.Collapsed : Visibility.Visible;
+            if (selected is not { } row || ReferenceEquals(details.Tag, row)) return;
+            RenderBook(row);
+        }
+        void RenderBook(BookRow row)
+        {
+            details.Tag = row;
+            backdrop.Background = row.CoverTint;
+            var title = Ui.Text(row.Name, 21);
+            title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            var chapter = Ui.Text($"{row.Author}  ·  {row.Chapter}", 13, true);
+            foreach (var line in new[] { title, chapter })
             {
-                details.Tag = row;
-                details.Content = ShelfDetails(row);
+                line.MaxLines = 1;
+                line.TextTrimming = TextTrimming.CharacterEllipsis;
             }
+            var progress = new ProgressBar { Value = row.Percent, VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(progress, "全书阅读进度");
+            var track = Ui.Columns("*,Auto", progress, Ui.Text(row.ProgressLabel, 12, true));
+            var description = Ui.Stack(title, chapter, track);
+            description.Spacing = 4;
+            description.VerticalAlignment = VerticalAlignment.Center;
+            details.Content = Ui.Columns("Auto,*", ShelfThumbnail(row), description);
         }
         void SelectBook(BookRow? row)
         {
@@ -156,7 +239,6 @@ public sealed partial class MainWindow
             synchronizing = true;
             try { covers.SelectedItem = row; list.SelectedItem = row; }
             finally { synchronizing = false; }
-            quickTitle.Text = row?.Name ?? "";
             quickRead.Content = row?.ReadLabel ?? "开始阅读";
             ArrangeDetails();
         }
@@ -185,7 +267,14 @@ public sealed partial class MainWindow
             shelfKind = kinds.SelectedIndex == 1 ? "local" : kinds.SelectedIndex == 2 ? "online" : "";
             shelfQuery = search.Text;
             var query = shelfQuery.Trim();
-            var visible = books.Where(book => (shelfGroup == "" || book.Data.S("groupId", "g_default") == shelfGroup) &&
+            filter.Content = shelfGroup == "" && shelfKind == "" ? "筛选" : "已筛选";
+            var visible = books.Where(book => (shelfStatus switch
+            {
+                1 => book.Progress.Length > 0 && book.Percent < 100,
+                2 => book.Progress.Length == 0,
+                3 => book.Percent >= 100,
+                _ => true
+            }) && (shelfGroup == "" || book.Data.S("groupId", "g_default") == shelfGroup) &&
                 (shelfKind == "" || (book.Data.S("kind") == "local") == (shelfKind == "local")) &&
                 (query.Length == 0 || book.Name.Contains(query, StringComparison.OrdinalIgnoreCase) || book.Author.Contains(query, StringComparison.OrdinalIgnoreCase)));
             var chinese = StringComparer.Create(CultureInfo.GetCultureInfo("zh-CN"), true);
@@ -216,6 +305,17 @@ public sealed partial class MainWindow
             };
             view.ContainerContentChanging += (_, e) =>
             {
+                if (view == covers)
+                {
+                    e.ItemContainer.PointerEntered -= ShowBookActions;
+                    e.ItemContainer.PointerExited -= HideBookActions;
+                    HideBookActions(e.ItemContainer, null);
+                    if (!e.InRecycleQueue)
+                    {
+                        e.ItemContainer.PointerEntered += ShowBookActions;
+                        e.ItemContainer.PointerExited += HideBookActions;
+                    }
+                }
                 if (!e.InRecycleQueue && e.Item is BookRow row) e.ItemContainer.ContextFlyout = BookMenu(row.Data);
             };
             view.AddHandler(UIElement.DoubleTappedEvent, new Microsoft.UI.Xaml.Input.DoubleTappedEventHandler((_, e) =>
@@ -245,7 +345,12 @@ public sealed partial class MainWindow
         kinds.SelectionChanged += (_, _) => Refresh();
         search.TextChanged += (_, _) => Refresh();
         sort.SelectionChanged += (_, _) => { store.Settings["shelfSort"] = SortKeys[Math.Max(0, sort.SelectedIndex)]; SaveSoon(); Refresh(); };
-        split.SizeChanged += (_, _) => ArrangeDetails();
+        tabs.SelectionChanged += (_, _) =>
+        {
+            if (tabs.SelectedItem is null) return;
+            shelfStatus = tabs.Items.IndexOf(tabs.SelectedItem);
+            Refresh();
+        };
         if (books.Any(row => row.Data.S("kind") == "online"))
             headerActions.Children.Insert(1, ActionButton("批量检查更新", () => ChooseShelfUpdatesAsync(
                 (listVisible ? (ListViewBase)list : covers).Items.OfType<BookRow>().Where(row => row.Data.S("kind") == "online").ToArray(),
@@ -276,7 +381,10 @@ public sealed partial class MainWindow
             return () =>
             {
                 // Keep the visible order when returning. A new sort or filter still reads the updated progress.
-                view.Items.OfType<BookRow>().FirstOrDefault(row => ReferenceEquals(row.Data, book))?.UpdateReadingProgress(store.Progress);
+                var opened = view.Items.OfType<BookRow>().FirstOrDefault(row => ReferenceEquals(row.Data, book));
+                opened?.UpdateReadingProgress(store.Progress);
+                if (opened is not null && (shelfStatus == 2 || shelfStatus == 1 && opened.Percent >= 100 ||
+                    shelfStatus == 3 && opened.Percent < 100)) Refresh();
                 details.Tag = null;
                 SelectBook(selected);
                 root.UpdateLayout();
@@ -302,6 +410,21 @@ public sealed partial class MainWindow
         return PageLayout(header, split);
     }
 
+    private static void ShowBookActions(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs args)
+    {
+        if (sender is GridViewItem { ContentTemplateRoot: FrameworkElement template } item && template.FindName("BookActions") is Button button)
+        {
+            button.Flyout = item.ContextFlyout;
+            button.Visibility = Visibility.Visible;
+        }
+    }
+
+    private static void HideBookActions(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs? args)
+    {
+        if (sender is GridViewItem { ContentTemplateRoot: FrameworkElement template } && template.FindName("BookActions") is Button button)
+            button.Visibility = Visibility.Collapsed;
+    }
+
     private static ScrollViewer? ShelfScrollViewer(ListViewBase view)
     {
         for (DependencyObject? node = view.ItemsPanelRoot; node is not null && node != view; node = VisualTreeHelper.GetParent(node))
@@ -317,22 +440,35 @@ public sealed partial class MainWindow
         return button;
     }
 
-    private FrameworkElement ShelfDetails(BookRow row, Action? dismiss = null)
+    private static Border ShelfThumbnail(BookRow row)
     {
         const double width = 64;
         var cover = new Border { Width = width, Height = 96, CornerRadius = new(6), Background = row.CoverTint };
         AutomationProperties.SetAccessibilityView(cover, AccessibilityView.Raw);
         var coverTitle = new TextBlock
         {
-            Text = row.CoverLetter, FontFamily = new("SimSun"), FontSize = 27,
+            Text = BookRow.BalancedTitle(row.Name, 3), FontFamily = new("SimSun"), FontSize = 14,
+            TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 4,
+            Margin = new(10, 10, 5, 5),
             Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Top
         };
-        var coverLayer = new Grid { Children = { coverTitle } };
+        var spine = new Border
+        {
+            Margin = new(4, 0, 0, 0), BorderThickness = new(1, 0, 0, 0),
+            BorderBrush = new SolidColorBrush(Microsoft.UI.Colors.White), Opacity = .26
+        };
+        var coverLayer = new Grid { Children = { spine, coverTitle } };
         if (row.Cover is { } uri)
             coverLayer.Children.Add(new Image { Source = new BitmapImage(new Uri(uri)) { DecodePixelWidth = (int)width * 2 },
                 Stretch = Stretch.UniformToFill });
         cover.Child = coverLayer;
+        return cover;
+    }
+
+    private FrameworkElement ShelfDetails(BookRow row, Action? dismiss = null)
+    {
+        var cover = ShelfThumbnail(row);
 
         var title = Ui.Text(row.Name, 21);
         title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;

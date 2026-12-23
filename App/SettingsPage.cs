@@ -19,30 +19,81 @@ public sealed partial class MainWindow
 
     private FrameworkElement SettingsPage()
     {
-        var header = PageHeader("设置");
-        header.HorizontalAlignment = HorizontalAlignment.Center;
-        var content = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 22, Padding = new(0, 0, 0, 28) };
-        foreach (var (label, body) in new (string, FrameworkElement)[]
+        var search = new TextBox { PlaceholderText = "搜索设置", Width = 220 };
+        AutomationProperties.SetName(search, "搜索设置");
+        var header = PageHeader("设置", search);
+        var sections = new (string Title, string Terms, FrameworkElement Body)[]
         {
-            ("阅读", ReadingSettings()), ("朗读", SpeechSettings()), ("书架", ShelfSettings()),
-            ("搜索与网络", SearchSettings()), ("数据与备份", BackupSettings()), ("云端同步", CloudSettings()),
-            ("系统", SystemSettings()), ("关于与更新", AboutSettings())
-        })
+            ("阅读与排版", "背景 字号 字体 行距 段距 正文宽度 阅读方式 翻页 滚动 下一章 夜间", ReadingSettings()),
+            ("朗读与音色", "TTS 语音 导入 删除 试听 语速 音调 音量", SpeechSettings()),
+            ("书架与显示", "排序 封面大小", ShelfSettings()),
+            ("搜索与网络", "书源 换源 检索 并发", SearchSettings()),
+            ("数据与备份", "导出 恢复 补充预置 打开数据目录 清理在线章节缓存", BackupSettings()),
+            ("云端同步", "WebDAV 服务器地址 账号 应用密码 远端目录 自动备份 网络音色", CloudSettings()),
+            ("系统", "主题 托盘 窗口 最小化", SystemSettings()),
+            ("关于与更新", "版本 GitHub 发布记录 反馈 问题 建议 日志", AboutSettings())
+        };
+        var index = new ListView { Width = 152, IsItemClickEnabled = true, VerticalAlignment = VerticalAlignment.Top };
+        AutomationProperties.SetName(index, "设置分区");
+        var content = new StackPanel { Spacing = 24, Padding = new(0, 0, 12, 28) };
+        foreach (var section in sections)
         {
-            var heading = Ui.Text(label, 18);
+            var heading = Ui.Text(section.Title, 18);
             heading.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
-            var section = Ui.Stack(heading, Ui.Panel(SettingsRows(body)));
-            section.Spacing = 10;
-            content.Children.Add(section);
+            AutomationProperties.SetHeadingLevel(heading, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
+            var group = Ui.Stack(heading, Ui.Panel(SettingsRows(section.Body)));
+            group.Spacing = 10;
+            content.Children.Add(group);
+            index.Items.Add(new ListViewItem { Content = section.Title, Tag = group });
         }
-        var surface = new Grid();
-        surface.Children.Add(content);
-        var scroll = Ui.Scroll(surface);
+        var empty = Ui.Text("没有匹配的设置，请换个关键词。", 14, true);
+        empty.Visibility = Visibility.Collapsed;
+        content.Children.Add(empty);
+        var scroll = Ui.Scroll(content);
+        AutomationProperties.SetName(scroll, "设置内容");
         scroll.HorizontalScrollMode = ScrollMode.Disabled;
         scroll.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        scroll.SizeChanged += (_, e) => header.Width = content.Width = Math.Min(720, Math.Max(0, e.NewSize.Width - 16));
-        return PageLayout(header, scroll);
+        var layout = Ui.Columns("Auto,*", index, scroll);
+        layout.SizeChanged += (_, e) =>
+        {
+            var wide = e.NewSize.Width >= 820;
+            index.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+            layout.ColumnSpacing = wide ? 28 : 0;
+        };
+        double Top(FrameworkElement group) => group.TransformToVisual(content).TransformPoint(default).Y;
+        void Highlight()
+        {
+            var visible = index.Items.Cast<ListViewItem>().Where(item => item.Visibility == Visibility.Visible);
+            index.SelectedItem = scroll.ScrollableHeight > 0 && scroll.VerticalOffset >= scroll.ScrollableHeight - 1
+                ? visible.LastOrDefault()
+                : visible.LastOrDefault(item => Top((FrameworkElement)item.Tag) <= scroll.VerticalOffset + 16);
+        }
+        index.ItemClick += (_, e) =>
+        {
+            var entry = index.Items.Cast<ListViewItem>().First(item => item.Content.Equals(e.ClickedItem) || ReferenceEquals(item, e.ClickedItem));
+            scroll.ChangeView(null, Math.Min(scroll.ScrollableHeight, Top((FrameworkElement)entry.Tag)), null, true);
+        };
+        scroll.ViewChanged += (_, _) => Highlight();
+        scroll.Loaded += (_, _) => Highlight();
+        search.TextChanged += (_, _) =>
+        {
+            var query = search.Text.Trim();
+            var matches = 0;
+            for (var i = 0; i < sections.Length; i++)
+            {
+                var section = sections[i];
+                var match = (section.Title + " " + section.Terms).Contains(query, StringComparison.OrdinalIgnoreCase);
+                if (match) matches++;
+                ((ListViewItem)index.Items[i]).Visibility = content.Children[i].Visibility = match ? Visibility.Visible : Visibility.Collapsed;
+            }
+            empty.Visibility = matches == 0 ? Visibility.Visible : Visibility.Collapsed;
+            scroll.UpdateLayout();
+            scroll.ChangeView(null, 0, null, true);
+            Highlight();
+        };
+        var pageBody = Ui.Rows("Auto,*", header, layout);
+        pageBody.MaxWidth = 944;
+        return PageLayout(pageBody);
     }
 
     private static FrameworkElement SettingsRows(FrameworkElement body)
@@ -88,17 +139,66 @@ public sealed partial class MainWindow
             ChoiceSetting("阅读方式", "pageMode", ["滚动", "翻页"], ["scroll", "paged"], () => RefreshReaderAppearanceAsync(true)),
             ChoiceSetting("背景", "theme", ["跟随应用", "纸白", "米黄", "浅绿", "夜间"], ["auto", "paper", "sepia", "green", "night"], RefreshReaderThemeAsync),
             ChoiceSetting("字体", "fontFamily", ["宋体", "微软雅黑", "JetBrains Mono"], ["serif", "sans", "jetbrains"], () => RefreshReaderAppearanceAsync(false)),
-            SliderSetting("字号", "fontSize", 14, 42, 1, 22, () => RefreshReaderAppearanceAsync(false)),
-            SliderSetting("行距", "lineHeight", 1.2, 2.6, 0.1, 1.7, () => RefreshReaderAppearanceAsync(false)),
+            SliderSetting("字号", "fontSize", 14, 42, 1, 22, () => RefreshReaderAppearanceAsync(false), readerControls: reader),
+            SliderSetting("行距", "lineHeight", 1.2, 2.6, 0.1, 1.7, () => RefreshReaderAppearanceAsync(false), readerControls: reader),
             SliderSetting("段距", "paraGapEm", 0, 2, 0.1, 0.5, () => RefreshReaderAppearanceAsync(false)),
-            SliderSetting("正文宽度", "readingWidth", 420, 1400, 20, 760, () => RefreshReaderAppearanceAsync(false)),
+            SliderSetting("正文宽度", "readingWidth", 420, 1400, 20, 760, () => RefreshReaderAppearanceAsync(false), readerControls: reader),
             ToggleSetting("滚动时加载下一章", "autoCacheNext", true));
         if (!reader) return body;
-        var mode = body.Children[0];
+        var mode = (ComboBox)body.Children[0];
+        var theme = (ComboBox)body.Children[1];
+        var font = (ComboBox)body.Children[2];
+        body.Children.RemoveAt(1);
         body.Children.RemoveAt(0);
-        body.Children.Insert(body.Children.Count - 1, mode);
-        body.VerticalAlignment = VerticalAlignment.Top;
+        body.Children.Insert(0, ReaderChoices(theme, ["跟随", "纸白", "米黄", "浅绿", "夜间"],
+            ["#8896AD", "#FAFAFA", "#F5EFDF", "#E8EFDF", "#202020"]));
+        body.Children.Insert(body.Children.Count - 1, ReaderChoices(mode, ["滚动", "翻页"]));
+        font.Width = double.NaN;
+        font.HorizontalAlignment = HorizontalAlignment.Stretch;
+        font.ItemTemplate = Ui.Template("""
+            <TextBlock Text="{Binding}" FontFamily="{Binding}"/>
+            """);
+        body.Spacing = 12;
+                body.VerticalAlignment = VerticalAlignment.Top;
         return Ui.Scroll(body);
+    }
+
+    private static FrameworkElement ReaderChoices(ComboBox setting, string[] labels, string[]? colors = null)
+    {
+        var row = new Grid { ColumnSpacing = 4 };
+        var buttons = new List<ToggleButton>();
+        for (var i = 0; i < labels.Length; i++)
+        {
+            var choice = i;
+            var text = Ui.Text(labels[i], 13);
+            text.HorizontalAlignment = HorizontalAlignment.Center;
+            var button = new ToggleButton
+            {
+                IsChecked = setting.SelectedIndex == i, Content = text, Padding = new(3, 6, 3, 6),
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            if (colors is not null)
+            {
+                var sample = (Border)Microsoft.UI.Xaml.Markup.XamlReader.Load(
+                    $"<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='25' Height='25' CornerRadius='13' Background='{colors[i]}' BorderThickness='1' BorderBrush='#50000000'/>");
+                var stack = Ui.Stack(sample, text);
+                stack.Spacing = 5;
+                button.Content = stack;
+            }
+            AutomationProperties.SetName(button, setting.Items[i].ToString());
+            button.Click += (_, _) =>
+            {
+                setting.SelectedIndex = choice;
+                foreach (var other in buttons) other.IsChecked = other == button;
+            };
+            buttons.Add(button);
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Grid.SetColumn(button, i);
+            row.Children.Add(button);
+        }
+        var field = Ui.Stack(Ui.Text(setting.Header.ToString()!), row);
+        field.Spacing = 6;
+        return field;
     }
 
     private FrameworkElement SpeechSettings(bool reader = false)
@@ -343,7 +443,7 @@ public sealed partial class MainWindow
         };
         return box;
     }
-    private FrameworkElement SliderSetting(string label, string key, double min, double max, double step, double initial, Func<Task>? changed = null, JsonObject? data = null)
+    private FrameworkElement SliderSetting(string label, string key, double min, double max, double step, double initial, Func<Task>? changed = null, JsonObject? data = null, bool readerControls = false)
     {
         data ??= store.Settings;
         var value = Ui.Text("", 13, true);
@@ -356,7 +456,28 @@ public sealed partial class MainWindow
             _ = RunAsync(async () => { if (changed is not null) await changed(); await store.SaveAsync(); });
         };
         slider.ValueChanged += (_, e) => { data[key] = e.NewValue; value.Text = e.NewValue.ToString("0.##"); timer.Stop(); timer.Start(); };
+        if (key == "fontSize" && readerControls)
+        {
+            slider.Header = null;
+            var smaller = Button("A−", () => slider.Value = Math.Max(min, slider.Value - step));
+            var larger = Button("A+", () => slider.Value = Math.Min(max, slider.Value + step));
+            AutomationProperties.SetName(smaller, "减小字号");
+            AutomationProperties.SetName(larger, "增大字号");
+            AutomationProperties.SetName(slider, label);
+            slider.MinWidth = 70;
+            return Ui.Stack(Ui.Columns("*,Auto", Ui.Text(label), value), Ui.Columns("Auto,*,Auto", smaller, slider, larger));
+        }
         var row = Ui.Columns("*,44", slider, value); row.Width = 286; row.HorizontalAlignment = HorizontalAlignment.Left;
+        if (readerControls)
+        {
+            var presets = key == "lineHeight"
+                ? new[] { ("紧凑", 1.4), ("标准", 1.7), ("宽松", 2.1) }
+                : new[] { ("窄", 560d), ("适中", 760d), ("宽", 1000d) };
+            var shortcuts = Ui.Row(presets.Select(option => Button(option.Item1, () => slider.Value = option.Item2)).ToArray());
+            var field = Ui.Stack(row, shortcuts);
+            field.Spacing = 2;
+            return field;
+        }
         return row;
     }
     private FrameworkElement ToggleSetting(string label, string key, bool initial, JsonObject? data = null)

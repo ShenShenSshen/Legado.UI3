@@ -52,7 +52,7 @@ public sealed partial class MainWindow
             ShowNotice($"已停用 {unavailable.Length} 个失效源");
         });
         var actions = Ui.AdaptiveCommands(import, Button("批量选择", ToggleSourceSelection), ActionButton("检测", DetectSourcesAsync), new DropDownButton { Content = "更多", Flyout = more });
-        var query = new TextBox { PlaceholderText = "搜索名称或网址", Text = sourceQuery, MinWidth = 135 };
+        var query = new TextBox { PlaceholderText = "搜索书源、网址或分组", Text = sourceQuery, MinWidth = 135 };
         AutomationProperties.SetName(query, "搜索书源名称、网址或分组");
         var groups = new[] { "全部分组" }.Concat(store.Sources.Objects().Select(s => s.S("group", "未分组")).Distinct().Order()).ToArray();
         var group = Ui.Combo(groups, Math.Max(0, Array.IndexOf(groups, sourceGroup)), 120);
@@ -94,7 +94,7 @@ public sealed partial class MainWindow
         }).ToArray();
         retestSources = new Button { Content = "重测失败", VerticalAlignment = VerticalAlignment.Center };
         retestSources.Click += (_, _) => _ = RunAsync(RetestFailedSourcesAsync);
-        var shortcuts = Ui.AdaptiveCommands([.. sourceViews, retestSources]);
+        var shortcuts = Ui.Columns("*,Auto", Ui.AdaptiveCommands(sourceViews), retestSources);
         selectedCount = Ui.Text("已选 0 项");
         var selectionActions = new MenuFlyout();
         AddMenuAction(selectionActions, "启用所选", () => { SetSelectedSourcesEnabled(true); return Task.CompletedTask; });
@@ -108,18 +108,20 @@ public sealed partial class MainWindow
             SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             ItemTemplate = Ui.Template("""
-            <Grid Padding="8,7" ColumnSpacing="16" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="90"/><ColumnDefinition Width="64"/><ColumnDefinition Width="70"/></Grid.ColumnDefinitions>
-              <StackPanel Spacing="4"><TextBlock Text="{Binding Name}" FontSize="15" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Url}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/></StackPanel>
-              <TextBlock Grid.Column="1" Text="{Binding Group}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-              <TextBlock Grid.Column="2" Text="{Binding Quality}" VerticalAlignment="Center"/>
+            <Grid Padding="8,9" ColumnSpacing="12" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="80"/><ColumnDefinition Width="86"/><ColumnDefinition Width="60"/></Grid.ColumnDefinitions>
+              <StackPanel Spacing="3"><TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Url}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/></StackPanel>
+              <TextBlock Grid.Column="1" Text="{Binding Group}" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+              <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Spacing="6">
+                <Ellipse Fill="{ThemeResource SystemFillColorCriticalBrush}" Width="7" Height="7" Visibility="{Binding FailureVisibility}"/>
+                <TextBlock Text="{Binding DetectionLabel}" FontSize="13"/>
+              </StackPanel>
               <ToggleSwitch Grid.Column="3" IsOn="{Binding Enabled,Mode=TwoWay}" OnContent="" OffContent="" MinWidth="60" VerticalAlignment="Center" AutomationProperties.Name="{Binding Name}"/>
             </Grid>
             """)
         };
         AutomationProperties.SetName(sourceList, "书源列表");
-        sourceHeader = Ui.Columns("*,90,64,70", Ui.Text("名称 / 网址", 13, true), Ui.Text("分组", 13, true), Ui.Text("检测结果", 13, true), Ui.Text("启用", 13, true));
-        sourceHeader.ColumnSpacing = 16;
+        sourceHeader = Ui.Columns("*,80,86,60", sourceCount, Ui.Text("分组", 13, true), Ui.Text("检测结果", 13, true), Ui.Text("启用", 13, true));
         sourceHeader.Margin = new Thickness(20, 0, 22, 3);
         var empty = Ui.Text("没有符合筛选条件的书源", 14, true);
         empty.HorizontalAlignment = HorizontalAlignment.Center;
@@ -128,9 +130,9 @@ public sealed partial class MainWindow
         var body = new Grid();
         body.Children.Add(sourceList);
         body.Children.Add(empty);
-        var labels = Ui.Stack(Ui.AdaptiveCommands(selectionBar), sourceCount, sourceHeader);
+        var labels = Ui.Stack(Ui.AdaptiveCommands(selectionBar), sourceHeader);
         labels.Spacing = 8;
-        var catalogue = Ui.Rows("Auto,Auto,Auto,*", filter, shortcuts, labels, body);
+        var catalogue = Ui.Rows("Auto,Auto,Auto,*", shortcuts, filter, labels, body);
         catalogue.RowSpacing = 10;
         var split = SourceSplit(sourceList, catalogue);
         RefreshSources();
@@ -142,7 +144,7 @@ public sealed partial class MainWindow
         var details = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var close = new Button { Content = "关闭" };
         AutomationProperties.SetName(close, "关闭检测详情");
-        var header = Ui.Columns("*,Auto", Ui.Text("检测详情", 16, true), close);
+        var header = Ui.Columns("*,Auto", Ui.Text("检测详情", 14, true), close);
         var detail = Ui.Panel(Ui.Rows("Auto,*", header, Ui.Scroll(details)));
         AutomationProperties.SetName(detail, "书源检测详情");
         detail.Padding = new(16);
@@ -157,7 +159,7 @@ public sealed partial class MainWindow
             var active = !sourceSelecting ? (list.SelectedItem as SourceRow)?.Data : null;
             Grid.SetColumn(detail, wide ? 1 : 0);
             Grid.SetColumnSpan(detail, wide ? 1 : 2);
-            detail.Width = wide ? Math.Clamp(split.ActualWidth * .35, 295, 370) : double.NaN;
+            detail.Width = wide ? Math.Clamp(split.ActualWidth * .34, 300, 410) : double.NaN;
             detail.Height = wide ? double.NaN : Math.Max(90, Math.Min(490, split.ActualHeight - 8));
             detail.Margin = wide ? new Thickness(14, 0, 0, 0) : new Thickness(0);
             detail.VerticalAlignment = wide ? VerticalAlignment.Stretch : VerticalAlignment.Bottom;
@@ -376,14 +378,28 @@ public sealed partial class MainWindow
         {
             var stage = SourceRow.DetectionStage(source, key);
             var name = stage.S("state") switch { "passed" => "通过", "failed" => "失败", "noResult" => "无结果", _ => "未检测" };
-            var status = Ui.Text(name, 14);
+            var status = Ui.Text(name, 13);
             status.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
             var note = stage.S("note");
-            var explanation = note.Length > 0 ? Ui.Stack(status, Ui.Text(note, 13, true)) : Ui.Stack(status);
-            explanation.Spacing = 3;
-            var heading = Ui.Text(label, 14);
-            heading.VerticalAlignment = VerticalAlignment.Top;
-            content.Children.Add(Ui.Columns("48,*", heading, explanation));
+            var icon = new FontIcon { FontSize = 15, Glyph = name switch
+            {
+                "通过" => "\uE73E", "失败" => "\uE711", "无结果" => "\uE721", _ => "\uE823"
+            }};
+            if (name is "通过" or "失败")
+                icon.Foreground = Ui.Brush(name == "通过" ? "SystemFillColorSuccessBrush" : "SystemFillColorCriticalBrush");
+            var heading = Ui.Columns("Auto,*,Auto", icon, Ui.Text(label, 15), status);
+            var stageInfo = Ui.Stack(heading);
+            stageInfo.Spacing = 5;
+            if (note.Length > 0)
+            {
+                var reason = Ui.Text(note, 13, true);
+                reason.IsTextSelectionEnabled = true;
+                reason.Margin = new Thickness(27, 0, 0, 0);
+                stageInfo.Children.Add(reason);
+            }
+            var stageCard = Ui.Panel(stageInfo);
+            stageCard.Padding = new Thickness(12);
+            content.Children.Add(stageCard);
         }
         return content;
     }

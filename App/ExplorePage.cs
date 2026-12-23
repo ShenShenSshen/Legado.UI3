@@ -37,15 +37,16 @@ public sealed partial class MainWindow
                 }
             },
             ItemTemplate = Ui.Template("""
-                <Border Margin="0,0,8,8" Padding="10" CornerRadius="8" BorderThickness="1"
-                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <Border Margin="0,0,8,8" Padding="12" CornerRadius="10"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
                   <Grid ColumnSpacing="12">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="64"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                    <Border Height="88" CornerRadius="5" Background="{Binding CoverTint}" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="76"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Border Height="108" CornerRadius="5" Background="{Binding CoverTint}" VerticalAlignment="Center">
                       <Grid>
-                        <TextBlock Text="{Binding CoverLetter}" FontFamily="SimSun" FontSize="24"
-                                   Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                   AutomationProperties.AccessibilityView="Raw"/>
+                        <Border Margin="5,0,0,0" BorderBrush="#45FFFFFF" BorderThickness="1,0,0,0"/>
+                        <TextBlock Text="{Binding Name}" FontFamily="SimSun" FontSize="15" Margin="12,13,7,8"
+                                   TextWrapping="Wrap" MaxLines="4" TextTrimming="CharacterEllipsis"
+                                   Foreground="#FFFFF5DF" VerticalAlignment="Top" AutomationProperties.AccessibilityView="Raw"/>
                         <Image Source="{Binding Cover}" Stretch="UniformToFill" AutomationProperties.AccessibilityView="Raw"/>
                       </Grid>
                     </Border>
@@ -54,8 +55,10 @@ public sealed partial class MainWindow
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"
                                    MaxLines="2" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock Grid.Column="1" Text="{Binding RankLabel}" FontSize="12"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <Border Grid.Column="1" CornerRadius="5" Padding="6,3" VerticalAlignment="Top"
+                                Background="{Binding RankBrush}" Visibility="{Binding RankVisibility}">
+                          <TextBlock Text="{Binding RankLabel}" FontSize="12" FontWeight="SemiBold" Foreground="White"/>
+                        </Border>
                       </Grid>
                       <TextBlock Text="{Binding Metadata}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                  TextTrimming="CharacterEllipsis"/>
@@ -75,7 +78,7 @@ public sealed partial class MainWindow
             var width = Math.Max(1, results.ActualWidth - 16);
             var columns = Math.Clamp((int)(width / 300), 1, 3);
             panel.ItemWidth = Math.Floor(width / columns);
-            panel.ItemHeight = 124;
+            panel.ItemHeight = 148;
             panel.MaximumRowsOrColumns = columns;
         }
         results.Loaded += (_, _) => SizeCards();
@@ -98,14 +101,23 @@ public sealed partial class MainWindow
         next.Click += (_, _) => _ = LoadBooksAsync(pageNumber + 1);
         previous.IsEnabled = next.IsEnabled = false;
         paging.Visibility = Visibility.Collapsed;
-        var categoryButton = ExplorePicker("分类或榜单", "筛选分类或榜单", () => categories, () => selectedCategory, choice =>
+        var shortcuts = Ui.Row();
+        var strip = Ui.AdaptiveCommands(shortcuts);
+        strip.Visibility = Visibility.Collapsed;
+        DropDownButton? categoryButton = null;
+        categoryButton = ExplorePicker("分类或榜单", "筛选分类或榜单", () => categories, () => selectedCategory, SelectCategory);
+        void SelectCategory(ExploreOption choice)
         {
+            if (ReferenceEquals(selectedCategory, choice)) return;
             selectedCategory = choice;
+            SetExploreChoice(categoryButton!, "分类或榜单", choice);
+            foreach (var button in shortcuts.Children.OfType<ToggleButton>())
+                button.IsChecked = ReferenceEquals(button.Tag, choice);
             pageNumber = 1;
             resultOffset = previousCount = 0;
             paging.Visibility = Visibility.Collapsed;
             _ = LoadBooksAsync(1);
-        });
+        }
         categoryButton.IsEnabled = false;
         var sourceButton = ExplorePicker("书源", "筛选书源名称或分组", () => sources, () => selectedSource, choice =>
         {
@@ -122,6 +134,8 @@ public sealed partial class MainWindow
         {
             request?.Cancel();
             categoryButton.Flyout.Hide();
+            shortcuts.Children.Clear();
+            strip.Visibility = Visibility.Collapsed;
             categories = [];
             selectedCategory = null;
             SetExploreChoice(categoryButton, "分类或榜单", null);
@@ -146,6 +160,23 @@ public sealed partial class MainWindow
                 selectedCategory = categories[0];
                 SetExploreChoice(categoryButton, "分类或榜单", selectedCategory);
                 categoryButton.IsEnabled = true;
+                if (categories.Length > 1)
+                {
+                    // Only the shortcuts have permanent controls. The full picker stays virtualized.
+                    foreach (var choice in categories.Take(7))
+                    {
+                        var button = new ToggleButton
+                        {
+                            Content = new TextBlock { Text = choice.Name, MaxWidth = 128, TextTrimming = TextTrimming.CharacterEllipsis },
+                            Tag = choice, IsChecked = choice == selectedCategory
+                        };
+                        AutomationProperties.SetName(button, choice.Name);
+                        ToolTipService.SetToolTip(button, choice.Name);
+                        button.Click += (_, _) => { button.IsChecked = true; SelectCategory(choice); };
+                        shortcuts.Children.Add(button);
+                    }
+                    strip.Visibility = Visibility.Visible;
+                }
             }
             catch (Exception e) { if (!loading.IsCancellationRequested) status.Text = e.Message; return; }
             finally { if (request == loading) request = null; }
@@ -209,7 +240,9 @@ public sealed partial class MainWindow
         Grid.SetColumn(categoryLabel, 1);
         filters.Children.Add(sourceLabel);
         filters.Children.Add(categoryLabel);
-        var layout = PageLayout(header, filters, Ui.Columns("*,Auto", status, paging), results);
+        var controls = Ui.Stack(filters, strip);
+        controls.Spacing = 12;
+        var layout = PageLayout(header, controls, Ui.Columns("*,Auto", status, paging), results);
         layout.Loaded += (_, _) => _ = LoadCategoriesAsync();
         layout.Unloaded += (_, _) => request?.Cancel();
         return layout;
@@ -291,7 +324,14 @@ public sealed record ExploreBookRow(SearchResult Book, int Rank)
 {
     public string Name => Book.Name;
     public string? Cover => Book.Cover;
-    public string CoverLetter => Name.Length == 0 ? "" : System.Globalization.StringInfo.GetNextTextElement(Name);
+    public Visibility RankVisibility => Rank > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public Microsoft.UI.Xaml.Media.Brush RankBrush => Rank switch
+    {
+        1 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 153, 94, 23)),
+        2 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 79, 99, 121)),
+        3 => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 145, 75, 52)),
+        _ => new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 87, 100, 103))
+    };
     public Microsoft.UI.Xaml.Media.Brush CoverTint => Ui.CoverTint(Name);
     public string Metadata => string.Join("  ·  ", new[] { Book.Hits[0].S("author"), Book.Hits[0].S("kind") }.Where(s => s.Length > 0));
     public string LastChapter => Book.Hits[0].S("lastChapter");

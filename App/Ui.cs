@@ -43,7 +43,11 @@ static class Ui
     }
     public static ComboBox Combo(IEnumerable<string> items, int selected = 0, double width = double.NaN)
     {
-        var box = new ComboBox { Width = width, MinWidth = 110, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var box = new ComboBox
+        {
+            Width = width, MinWidth = 110, HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         foreach (var item in items) box.Items.Add(item);
         box.SelectedIndex = selected;
         return box;
@@ -77,7 +81,7 @@ public sealed class BookRow : INotifyPropertyChanged
     public JsonObject Data { get; }
     public string Id => Data.S("id");
     public string Name => Data.S("name", "未命名");
-    public string CoverLetter => System.Globalization.StringInfo.GetNextTextElement(Name);
+    public string CoverTitle { get; }
     public string Author => Data.S("author") is { Length: > 0 } author ? author : "佚名";
     public string? Cover => Uri.TryCreate(Data.S("cover"), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" ? uri.AbsoluteUri : null;
     public string Chapter { get; private set; } = "";
@@ -89,10 +93,28 @@ public sealed class BookRow : INotifyPropertyChanged
     public Brush CoverTint => Ui.CoverTint(Name);
     public double Percent { get; private set; }
     public event PropertyChangedEventHandler? PropertyChanged;
-    public BookRow(JsonObject data, JsonObject progress)
+    public BookRow(JsonObject data, JsonObject progress, int titleColumns)
     {
         Data = data;
+        CoverTitle = BalancedTitle(Name, titleColumns);
         UpdateReadingProgress(progress);
+    }
+
+    internal static string BalancedTitle(string title, int columns)
+    {
+        // Balance short Chinese titles without splitting Latin words or surrogate pairs.
+        if (title.Length <= columns || title.Length > columns * 4 ||
+            !title.All(c => c is >= '\u3400' and <= '\u9fff')) return title;
+        int lines = (title.Length + columns - 1) / columns;
+        var parts = new string[lines];
+        int start = 0;
+        for (int i = 0; i < lines; i++)
+        {
+            int length = title.Length / lines + (i < title.Length % lines ? 1 : 0);
+            parts[i] = title.Substring(start, length);
+            start += length;
+        }
+        return string.Join("\n", parts);
     }
     public void UpdateReadingProgress(JsonObject progress)
     {
@@ -114,6 +136,10 @@ public sealed class SourceRow : INotifyPropertyChanged
     public string Name => Data.S("name");
     public string Url => Data.S("url");
     public string Group => Data.S("group", "未分组");
+    public string DetectionLabel => DetectionStage(Data, "search").S("state") == "failed" ? "搜索失败" :
+        DetectionStage(Data, "toc").S("state") == "failed" ? "目录失败" :
+        DetectionStage(Data, "content").S("state") == "failed" ? "正文失败" : Quality;
+    public Visibility FailureVisibility => DetectionFailed(Data) ? Visibility.Visible : Visibility.Collapsed;
     public string Quality => DetectionFailed(Data) ? "失败" : DetectionStage(Data, "search").S("state") == "noResult"
         ? "无结果" : Ui.Quality(Data);
     public string Note => Data.S("qNote", Data.S("lastError"));

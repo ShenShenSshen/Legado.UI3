@@ -28,6 +28,21 @@ public sealed partial class MainWindow
             foreach (var route in new[] { "search", "explore", "sources", "addons", "settings", "shelf" }) SelectPage(route);
             await Task.Delay(200);
             Check(true, "all navigation pages constructed");
+            SelectPage("settings");
+            var settingsPage = (FrameworkElement)page.Content;
+            await WaitForAsync(() => Task.FromResult(settingsPage.IsLoaded));
+            var findSetting = VisualChildren<TextBox>(settingsPage).Single(box => box.PlaceholderText == "搜索设置");
+            var sectionList = VisualChildren<ListView>(settingsPage).Single(list =>
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(list) == "设置分区");
+            findSetting.Text = "反馈";
+            await WaitForAsync(() => Task.FromResult(sectionList.Items.Cast<ListViewItem>().Count(item => item.Visibility == Visibility.Visible) == 1));
+            Check(sectionList.Items.Cast<ListViewItem>().Single(item => item.Visibility == Visibility.Visible).Content is "关于与更新",
+                "searching settings for feedback shows the update section");
+            findSetting.Text = "";
+            await WaitForAsync(() => Task.FromResult(sectionList.Items.Cast<ListViewItem>().All(item => item.Visibility == Visibility.Visible)));
+            Check(sectionList.Items.Cast<ListViewItem>().All(item => item.Visibility == Visibility.Visible),
+                "clearing settings search restores continuous scrolling through all sections");
+            SelectPage("shelf");
             await TestFeedbackReportAsync(Check);
             await TestUpdateDownloadAsync(Check);
             SelectPage("addons");
@@ -131,6 +146,12 @@ public sealed partial class MainWindow
             await Task.Delay(360);
             Check(readingPercent > .3 && readingPercent < .8, "scroll position tracked");
             var readingGeometry = await ReaderGeometryAsync();
+            SetReaderBars(false);
+            root.UpdateLayout();
+            Check(await ReaderGeometryAsync() == readingGeometry, "hiding floating tools leaves the reading viewport in place");
+            SetReaderBars(true);
+            root.UpdateLayout();
+            Check(await ReaderGeometryAsync() == readingGeometry, "showing floating tools preserves the reading position");
             var readingViewport = readerWeb.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point());
             var readingVersion = readingToken;
             ToggleDirectory();
@@ -527,9 +548,10 @@ public sealed partial class MainWindow
             SelectPage("settings");
             await WaitForAsync(() => Task.FromResult(VisualChildren<ComboBox>((Microsoft.UI.Xaml.DependencyObject)page.Content)
                 .Count(c => c.SelectedItem is string name && name == "全部") == 2));
-            var settingsScroll = VisualChildren<ScrollViewer>((Microsoft.UI.Xaml.DependencyObject)page.Content).First();
+            var settingsScroll = VisualChildren<ScrollViewer>((Microsoft.UI.Xaml.DependencyObject)page.Content).Single(scroll =>
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(scroll) == "设置内容");
             Check(settingsScroll.ExtentHeight > settingsScroll.ViewportHeight &&
-                VisualChildren<Microsoft.UI.Xaml.Controls.TextBlock>((Microsoft.UI.Xaml.DependencyObject)page.Content).Any(t => t.Text == "云端同步"),
+                VisualChildren<Microsoft.UI.Xaml.Controls.TextBlock>(settingsScroll).Any(t => t.Text == "云端同步"),
                 "settings are expanded together in one scrollable page");
             SelectPage("sources");
             ToggleSourceSelection();
@@ -873,6 +895,9 @@ public sealed partial class MainWindow
             await ChooseAsync("单页", category);
             await WaitForAsync(() => Task.FromResult(grid.Items.OfType<ExploreBookRow>().Any(row => row.RankLabel == "")));
             check(grid.Items.OfType<ExploreBookRow>().All(row => row.RankLabel == ""), "ordinary discovery categories omit rank labels");
+            var activeShortcut = VisualChildren<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(layout)
+                .Single(button => button.Tag is ExploreOption { Name: "单页" });
+            check(activeShortcut.IsChecked == true, "the classification picker updates the matching browse shortcut");
             var firstCard = grid.Items[0];
             grid.ScrollIntoView(firstCard);
             await WaitForAsync(() => Task.FromResult(grid.ContainerFromItem(firstCard) is GridViewItem));
@@ -886,6 +911,8 @@ public sealed partial class MainWindow
             check(true, "browse card opens the book preview");
             await ChooseAsync("Z 另一个源");
             await WaitForBookAsync("另一榜单");
+            check(VisualChildren<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(layout)
+                .Count(button => button.Tag is ExploreOption) == 7, "large browse lists render only seven permanent shortcuts");
             check(true, "native browse page can switch to another source and display its ranking");
             var (categoryPicker, categoryList) = await OpenPickerAsync(category);
             try
@@ -969,7 +996,7 @@ public sealed partial class MainWindow
         var savedSelection = shelfSelected;
         var alternate = book.Copy();
         alternate["id"] = "shelf-layout-test";
-        alternate["name"] = "另一本文集";
+        alternate["name"] = "我的赊刀人生";
         store.Books.Add(alternate);
         store.Progress[book.S("id")] = NewProgress(0, "第一章 山路", .5);
         try
@@ -990,6 +1017,16 @@ public sealed partial class MainWindow
                 "selecting a cover updates its detail pane without opening the reader");
             var toggle = VisualChildren<Microsoft.UI.Xaml.Controls.Primitives.ToggleButton>(shelf).Single(element =>
                 Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(element) == "紧凑列表");
+            var sort = VisualChildren<ComboBox>(shelf).Single(box =>
+                Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(box) == "书架排序");
+            var filter = VisualChildren<Button>(shelf).Single(button => button.Content is "筛选");
+            double Middle(FrameworkElement control) => control.TransformToVisual(root).TransformPoint(new(0, control.ActualHeight / 2)).Y;
+            bool Aligned() => Math.Abs(Middle(sort) - Middle(toggle)) < 1 && Math.Abs(Middle(sort) - Middle(filter)) < 1;
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(1280, 868));
+            await Task.Delay(350);
+            var tabs = VisualChildren<SelectorBar>(shelf).Single();
+            check(Math.Abs(Middle(tabs) - Middle(sort)) < 1, "wide shelf tabs align with sorting controls");
+            check(Aligned(), "shelf sort, filters and view controls share a vertical center");
             var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(toggle);
             ((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Toggle)).Toggle();
             var list = VisualChildren<ListView>(shelf).Single();
@@ -999,6 +1036,14 @@ public sealed partial class MainWindow
             AppWindow.Resize(new Windows.Graphics.SizeInt32(680, 640));
             await WaitForAsync(() => Task.FromResult(VisualChildren<Button>(shelf).Any(button => button.Content is "详情" && button.ActualWidth > 0)));
             var detailsButton = VisualChildren<Button>(shelf).Single(button => button.Content is "详情");
+            await Task.Delay(350);
+            check(Aligned(), "shelf sort stays centered when the navigation rail contracts");
+            AppWindow.Resize(new Windows.Graphics.SizeInt32(610, 660));
+            await Task.Delay(350);
+            var heading = VisualChildren<TextBlock>(shelf).Single(text => text.Text == "我的书架");
+            check(heading.TransformToVisual(root).TransformPoint(default).X >= navigation.CompactPaneLength,
+                "the compact navigation button stays clear of the shelf heading");
+            check(Aligned() && sort.ActualWidth >= 110, "narrow shelf toolbar keeps the sort label visible and centered");
             var quickRead = ((Grid)detailsButton.Parent).Children.OfType<Button>().Single(button => button.Content is "开始阅读");
             check(quickRead.Visibility == Microsoft.UI.Xaml.Visibility.Visible && quickRead.ActualWidth > 0,
                 "narrow bookshelf provides a compact details and read strip");
@@ -1144,7 +1189,7 @@ public sealed partial class MainWindow
         store.Progress[book.S("id")] = NewProgress(0, "第一章 山路", .36);
         await OpenReaderAsync(book);
         check(Math.Abs(readingPercent - .36) < .01 && store.Progress[book.S("id")]?["anchor"] is JsonObject,
-            "legacy percent-only progress restores and acquires a paragraph position");
+            $"legacy percent-only progress restores and acquires a paragraph position (percent {readingPercent}, anchor {readingAnchor is not null}, viewport {await ReaderGeometryAsync()})");
     }
 
     private void TestSearchBookIdentity(Action<bool, string> check)
@@ -1235,6 +1280,8 @@ public sealed partial class MainWindow
             await ShowFilterAsync("失败书源", SourceView.Failed);
             check(sourceList.Items.Count == 3, "the failed shortcut respects the active filters and excludes zero matches");
             var selected = sourceList.Items.OfType<SourceRow>().Single(row => row.Id == contentBroken.S("id"));
+            check(selected.DetectionLabel == "正文失败" && selected.FailureVisibility == Visibility.Visible,
+                "the source list identifies which detection stage failed");
             sourceList.SelectedItem = selected;
             var panel = Named<Border>("书源检测详情");
             await WaitForAsync(() => Task.FromResult(Grid.GetColumn(panel) == 1 &&
@@ -1309,8 +1356,14 @@ public sealed partial class MainWindow
             AddSearchHit(fast);
             check(sources.Items.Count == 2 && sources.SelectedIndex == 0 && !trial!.IsEnabled,
                 "streaming search adds new sources without replacing the active source selection");
+            var tabs = VisualChildren<SelectorBar>(panel).Single();
+            tabs.SelectedItem = tabs.Items[1];
+            await WaitForAsync(() => Task.FromResult(sources.Visibility == Visibility.Visible && sources.ActualHeight > 0));
+            check(chapters.Visibility == Visibility.Collapsed, "the source tab gives the available sources their own scrolling area");
             sources.SelectedIndex = 1;
             await WaitForAsync(() => Task.FromResult(trial!.IsEnabled && chapters.Items.Cast<string>().Contains("第二章 灯火")));
+            check(chapters.Visibility == Visibility.Visible && sources.Visibility == Visibility.Collapsed &&
+                tabs.SelectedItem == tabs.Items[0], "selecting a different source returns to the chapter directory");
             check(Grid.GetColumn(panel) == 1 && panel.Visibility == Visibility.Visible && results.Items.Count == 1,
                 "wide search shows the selected source directory next to the retained results after cancelling a slow source");
 

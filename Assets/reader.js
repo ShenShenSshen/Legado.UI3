@@ -74,14 +74,18 @@
       const rects = section.children[i].getClientRects();
       return !rects.length || before(rects[rects.length - 1]);
     });
-    const element = section.children[block];
-    if (!element) return null;
-    const text = element.firstChild;
-    const length = text instanceof Text ? text.length : 0;
-    const offset = length ? firstAfter(length, i => before(characterRect(text, i))) : 0;
-    if (length && offset === length) return null;
-    const rect = length ? characterRect(text, offset) : element.getClientRects()[0];
-    return rect ? { block, offset, length, inset:rect.top - view.top } : null;
+    // The top edge can fall in the line spacing below the last visible glyph.
+    // In that case the next paragraph supplies the first readable character.
+    for (let index = block; index < section.children.length; index++) {
+      const element = section.children[index];
+      const text = element.firstChild;
+      const length = text instanceof Text ? text.length : 0;
+      const offset = length ? firstAfter(length, i => before(characterRect(text, i))) : 0;
+      if (length && offset === length) continue;
+      const rect = length ? characterRect(text, offset) : element.getClientRects()[0];
+      if (rect) return { block:index, offset, length, inset:rect.top - view.top };
+    }
+    return null;
   }
   function anchorRect(section, anchor) {
     if (!anchor || !Number.isInteger(anchor.block) || !Number.isInteger(anchor.offset) || !Number.isFinite(anchor.inset)) return null;

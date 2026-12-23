@@ -20,6 +20,7 @@ public sealed partial class MainWindow
     private FrameworkElement? readerSettingsPane;
     private FrameworkElement? readerTop, readerBottom, readerError;
     private FrameworkElement? readerReviewActions;
+    private ProgressBar? readerTrack;
     private Button? readerBack;
     private bool readerOpenedFromSearch;
     private TextBlock? readerTitle, readerPosition;
@@ -46,10 +47,6 @@ public sealed partial class MainWindow
         readerPosition = Ui.Text("", 13, true);
         var directory = Button("目录", ToggleDirectory);
         var bookmark = ActionButton("加书签", AddBookmarkAsync);
-        var readerSettings = new Pivot();
-        readerSettings.Items.Add(new PivotItem { Header = "排版", VerticalContentAlignment = VerticalAlignment.Stretch, Content = ReadingSettings(reader: true) });
-        readerSettings.Items.Add(new PivotItem { Header = "朗读", VerticalContentAlignment = VerticalAlignment.Stretch, Content = Ui.Scroll(SpeechSettings(reader: true)) });
-        readerSettingsPane = ReaderPane("阅读设置", readerSettings);
         var typography = Button("排版", ToggleReaderSettings);
         AutomationProperties.SetName(typography, "阅读设置");
         readerSpeech = ActionButton("朗读", ToggleSpeechAsync);
@@ -66,14 +63,19 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(more, "更多阅读操作");
         ToolTipService.SetToolTip(more, "更多阅读操作");
         readerBack = ActionButton("返回书架", CloseReaderAsync);
-        readerTop = Ui.Columns("Auto,*,Auto", readerBack, readerTitle,
-            Ui.AdaptiveCommands(directory, bookmark, typography, readerSpeech, more));
-        readerTop.Margin = new(16, 8, 16, 6);
+        var heading = Ui.Columns("Auto,*", readerBack, readerTitle);
+        readerTop = ReaderToolbar(heading, VerticalAlignment.Top);
         readerPrevious = ActionButton("上一章", () => StepReaderAsync(-1));
         readerNext = ActionButton("下一章", () => StepReaderAsync(1));
         readerPosition.HorizontalAlignment = HorizontalAlignment.Center;
-        readerBottom = Ui.Columns("Auto,*,Auto", readerPrevious, readerPosition, readerNext);
-        readerBottom.Margin = new(16, 6, 16, 8);
+        readerTrack = new ProgressBar { Maximum = 1, Height = 4 };
+        AutomationProperties.SetName(readerTrack, "阅读进度");
+        var position = Ui.Stack(readerPosition, readerTrack);
+        position.Spacing = 3;
+        position.VerticalAlignment = VerticalAlignment.Center;
+        var paging = Ui.Columns("Auto,*,Auto", readerPrevious, position, readerNext);
+        var commands = Ui.AdaptiveCommands(directory, bookmark, typography, readerSpeech, more);
+        commands.HorizontalAlignment = HorizontalAlignment.Center;
 
         var readerBody = new Grid();
         readerBody.Children.Add(readerWeb);
@@ -83,8 +85,15 @@ public sealed partial class MainWindow
             ActionButton("从这里继续", ContinueFromReviewAsync));
         readerReviewActions.HorizontalAlignment = HorizontalAlignment.Center;
         UpdateReviewActions();
-        var content = Ui.Rows("Auto,*,Auto,Auto", readerTop, readerBody, readerReviewActions, readerBottom);
-        content.RowSpacing = 0;
+        var controls = Ui.Stack(commands, paging);
+        controls.Spacing = 8;
+        readerBottom = ReaderToolbar(controls, VerticalAlignment.Bottom);
+        readerBottom.MaxWidth = 480;
+        var bottom = Ui.Stack(readerReviewActions, readerBottom);
+        bottom.Spacing = 0;
+        bottom.VerticalAlignment = VerticalAlignment.Bottom;
+        readerReviewActions.Margin = new(0, 0, 0, 12);
+        var content = new Grid { Children = { readerBody, readerTop, bottom } };
         // Overlay keeps the WebView viewport at exactly the same size when the pane opens.
         readerSplit = new SplitView { DisplayMode = SplitViewDisplayMode.Overlay, PanePlacement = SplitViewPanePlacement.Right, OpenPaneLength = 344, Content = content };
         readerSurface = new Grid();
@@ -121,6 +130,30 @@ public sealed partial class MainWindow
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(20));
         progressTimer.Tick += (_, _) => { if (progressDirty && !readerBusy && reviewOrigin is null) _ = RunAsync(FlushReadingProgressAsync); };
         progressTimer.Start();
+    }
+
+    private static Border ReaderToolbar(FrameworkElement child, VerticalAlignment alignment)
+    {
+        var bar = Ui.Panel(child);
+        bar.Background = new Microsoft.UI.Xaml.Media.AcrylicBrush
+        {
+            TintOpacity = .88, FallbackColor = Microsoft.UI.Colors.WhiteSmoke,
+            TintColor = Microsoft.UI.Colors.WhiteSmoke
+        };
+        void MatchTheme()
+        {
+            var brush = (Microsoft.UI.Xaml.Media.AcrylicBrush)bar.Background;
+            brush.FallbackColor = brush.TintColor = bar.ActualTheme == ElementTheme.Dark
+                ? Microsoft.UI.Colors.DarkSlateGray : Microsoft.UI.Colors.WhiteSmoke;
+        }
+        bar.ActualThemeChanged += (_, _) => MatchTheme();
+        bar.Loaded += (_, _) => MatchTheme();
+        bar.Padding = new(12, 9, 12, 9);
+        bar.CornerRadius = new(14);
+        bar.Margin = new(16, 12, 16, 12);
+        bar.VerticalAlignment = alignment;
+        bar.MaxWidth = 760;
+        return bar;
     }
 
     private async Task OpenReaderAsync(JsonObject book, int? chapter = null, double? percent = null, bool fromSearch = false)
@@ -168,7 +201,7 @@ public sealed partial class MainWindow
             readerSplit!.IsPaneOpen = false;
             readerSwitch!.Visibility = book.S("kind") == "local" ? Visibility.Collapsed : Visibility.Visible;
             readerTitle!.Text = book.S("name");
-            SetReaderBars(true);
+            SetReaderBars(false);
             ShowReaderLoading();
             await initialization;
             if (book.S("kind") == "local") localChapters = await local.ChaptersAsync(book);
@@ -437,6 +470,8 @@ public sealed partial class MainWindow
         readerPrevious.IsEnabled = inPages || readingIndex > 0;
         readerNext.IsEnabled = inPages || readingIndex + 1 < readerChapters.Length;
         readerTitle!.Text = readerBook.S("name") + "  ·  " + readerChapters[readingIndex].S("title");
+        readerTrack!.Value = readerChapters[readingIndex].B("browserRendered") ? readingPercent :
+            (readingIndex + readingPercent) / readerChapters.Length;
         readerPosition!.Text = inPages && pages > 0 ? $"第 {page} / {pages} 页" :
             readerChapters[readingIndex].B("browserRendered") ? $"{readingPercent:P0}" : $"第 {readingIndex + 1} / {readerChapters.Length} 章";
     }
@@ -468,9 +503,13 @@ public sealed partial class MainWindow
 
     private void ToggleReaderSettings()
     {
-        if (readerSplit is null || readerSettingsPane is null || readerBook is null) return;
+        if (readerSplit is null || readerBook is null) return;
         if (readerSplit.IsPaneOpen && ReferenceEquals(readerSplit.Pane, readerSettingsPane))
         { readerSplit.IsPaneOpen = false; return; }
+        var readerSettings = new Pivot();
+        readerSettings.Items.Add(new PivotItem { Header = "排版", VerticalContentAlignment = VerticalAlignment.Stretch, Content = ReadingSettings(reader: true) });
+        readerSettings.Items.Add(new PivotItem { Header = "朗读", VerticalContentAlignment = VerticalAlignment.Stretch, Content = Ui.Scroll(SpeechSettings(reader: true)) });
+        readerSettingsPane = ReaderPane("阅读设置", readerSettings);
         readerSplit.Pane = readerSettingsPane;
         readerSplit.IsPaneOpen = true;
     }

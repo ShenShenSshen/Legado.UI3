@@ -53,7 +53,8 @@ public sealed partial class MainWindow : Window
         navigation.PaneDisplayMode = NavigationViewPaneDisplayMode.Auto;
         navigation.OpenPaneLength = 136;
         navigation.CompactPaneLength = 54;
-        navigation.CompactModeThresholdWidth = 640;
+        // Keep the menu button in the icon rail, clear of the page heading.
+        navigation.CompactModeThresholdWidth = 0;
         navigation.ExpandedModeThresholdWidth = 1344;
         navigation.IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed;
         foreach (var (tag, label, glyph) in new[] { ("shelf", "书架", "\uE8F1"), ("search", "搜索", "\uE721"), ("explore", "浏览", "\uE707"), ("sources", "书源", "\uE8A5"), ("addons", "扩展", "\uEA86") })
